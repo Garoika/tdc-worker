@@ -279,10 +279,8 @@ pub async fn run_monitor_loop(parent_pid: Option<u32>) -> anyhow::Result<()> {
         let box_w = cols.saturating_sub(1);
         let inner_w = box_w.saturating_sub(4).max(20);
 
-        let build_num = include_str!("../BUILD_NUMBER").trim();
-        let title = format!("TDC WORKER \u{2014} LIVE MONITOR DASHBOARD [Build #{}]", build_num);
-        let short_title = format!("TDC MONITOR [b{}]", build_num);
-        let title_disp = if visible_len(&title) > inner_w { short_title.as_str() } else { title.as_str() };
+        let title = "TDC WORKER \u{2014} LIVE MONITOR DASHBOARD";
+        let title_disp = if visible_len(title) > inner_w { "TDC MONITOR" } else { title };
         let t_vlen = visible_len(title_disp);
         let t_pad_left = (inner_w.saturating_sub(t_vlen)) / 2;
         let t_pad_right = inner_w.saturating_sub(t_vlen + t_pad_left);
@@ -319,11 +317,15 @@ pub async fn run_monitor_loop(parent_pid: Option<u32>) -> anyhow::Result<()> {
 
             let cpu_bar = render_cpu_bar(st.cpu_percent.max(1.5), (cols / 10).clamp(6, 16));
 
+            let build_num = include_str!("../BUILD_NUMBER").trim();
             lines.push(format!(
-                " {BOLD}Node:{RESET} {WHITE}{}{RESET} ({status_badge})   {BOLD}PID:{RESET} {DIM}Running{RESET}   {BOLD}Uptime:{RESET} {WHITE}{}{RESET}   {BOLD}Time:{RESET} {DIM}{}{RESET}",
+                " {BOLD}Node:{RESET} {WHITE}{}{RESET} {status_badge}   {BOLD}PID:{RESET} {DIM}Running{RESET}   {BOLD}Uptime:{RESET} {WHITE}{}{RESET}   {BOLD}Time:{RESET} {DIM}{}{RESET}",
                 st.node_name, uptime_str, now_hms
             ));
-            lines.push(format!(" {BOLD}CPU:{RESET}  {cpu_bar}   {BOLD}RAM:{RESET} {ram_str}"));
+            lines.push(format!(
+                " {BOLD}CPU:{RESET}  {cpu_bar}   {BOLD}RAM:{RESET} {ram_str}   {BOLD}Capacity:{RESET} {WHITE}{}{RESET}   {BOLD}Build:{RESET} {CYAN}#{}{RESET}",
+                st.max_containers, build_num
+            ));
             lines.push(format!("{CYAN}{}{RESET}", "─".repeat(inner_w + 4)));
 
             let mut total_farming = 0;
