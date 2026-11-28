@@ -315,7 +315,7 @@ async fn connect_and_serve(
                     let (ram_u, ram_t) = get_system_ram_mb();
                     crate::state_writer::save_state_to_disk(ram_u, ram_t);
                 } else if let IpcEvent::ContainerEvent { job_id, status, event, error, .. } = &evt {
-                    if status == "stopped" || status == "failed" {
+                    if status == "stopped" || status == "failed" || status == "completed" {
                         active_jobs.lock().await.remove(job_id);
                         crate::state_writer::remove_job(job_id);
                     } else if event == "error" {
@@ -382,8 +382,11 @@ async fn connect_and_serve(
                         debug!("HEARTBEAT_ACK received");
                     }
                     ServerMessage::SpawnContainer { job_id, account, target } => {
-                        let active_count = active_jobs.lock().await.len();
-                        if active_count >= max_containers {
+                        let (active_count, already_exists) = {
+                            let lock = active_jobs.lock().await;
+                            (lock.len(), lock.contains_key(&job_id))
+                        };
+                        if !already_exists && active_count >= max_containers {
                             warn!("Capacity limit reached ({}/{}). Rejecting job {}", active_count, max_containers, job_id);
                             let cid = format!("proc_{}", &job_id[..8.min(job_id.len())]);
                             let reject_evt = json!({
