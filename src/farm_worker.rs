@@ -115,67 +115,6 @@ pub async fn run_account_worker(
 
         // Find a live streamer for target game if not watching
         if current_streamer.is_none() {
-            // Check first if all campaigns for target_game are already 100% completed
-            if let Ok(Some(camp_info)) = gql.fetch_inventory_campaign_progress(&account.auth_token, &target_game).await {
-                if camp_info.is_completed {
-                    info!(
-                        "[{}] Campaign '{}' is already 100% ({}/{} mins)! Completing job without watching.",
-                        acc_tag, camp_info.campaign_name, camp_info.campaign_watched, camp_info.campaign_total
-                    );
-                    if let Some(tx) = &status_tx {
-                        let _ = tx.send(AccountRuntimeStatus {
-                            login: acc_tag.clone(),
-                            state: "COMPLETED".to_string(),
-                            current_game: target_game.clone(),
-                            current_channel: "-".to_string(),
-                            drop_name: camp_info.drop_name.clone(),
-                            progress_minutes: camp_info.campaign_watched,
-                            required_minutes: camp_info.campaign_total,
-                            percent: camp_info.campaign_percentage as f32,
-                            spade_count: total_spades,
-                            hls_segments_checked: total_hls_segments,
-                        }).await;
-                    }
-                    if let Some(tx) = &event_tx {
-                        let cid = format!("proc_{}", &job_id[..8.min(job_id.len())]);
-                        let claimed = if camp_info.earned_drops.is_empty() { None } else { Some(camp_info.earned_drops) };
-                        let _ = tx.send(IpcEvent::TelemetryUpdate {
-                            job_id: job_id.clone(),
-                            account_id: account_id.clone(),
-                            account_login: acc_tag.clone(),
-                            game: target_game.clone(),
-                            container_id: cid.clone(),
-                            telemetry: TelemetryPayload {
-                                campaign_name: camp_info.campaign_name,
-                                current_drop: camp_info.drop_name.clone(),
-                                drop_name: camp_info.drop_name,
-                                current_minutes: camp_info.drop_watched,
-                                required_minutes: camp_info.drop_required,
-                                drop_watched: camp_info.drop_watched,
-                                drop_required: camp_info.drop_required,
-                                campaign_watched: camp_info.campaign_watched,
-                                campaign_total: camp_info.campaign_total,
-                                campaign_percentage: camp_info.campaign_percentage,
-                                drop_index: camp_info.drop_index,
-                                drop_total: camp_info.drop_total,
-                                active_streamer: None,
-                                is_actively_watching: false,
-                                is_completed: true,
-                                claimed_drops: claimed,
-                            },
-                        }).await;
-                        let _ = tx.send(IpcEvent::ContainerEvent {
-                            job_id: job_id.clone(),
-                            container_id: cid,
-                            event: "completed".to_string(),
-                            status: "completed".to_string(),
-                            error: None,
-                        }).await;
-                    }
-                    break;
-                }
-            }
-
             let mut chosen = None;
 
             if !priority_streamers.is_empty() {
