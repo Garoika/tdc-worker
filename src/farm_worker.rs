@@ -108,6 +108,7 @@ pub async fn run_account_worker(
     let mut total_hls_segments: u32 = 0;
     let mut current_streamer: Option<StreamerChannel> = None;
     let mut streamer_blacklist: HashMap<String, std::time::Instant> = HashMap::new();
+    let mut completed_sent = false;
 
     while !cancel_token.is_cancelled() {
         // Expire blacklisted streamers older than 15 minutes
@@ -501,7 +502,8 @@ pub async fn run_account_worker(
                 },
             }).await;
 
-            if is_done {
+            if is_done && !completed_sent {
+                completed_sent = true;
                 let _ = tx.send(IpcEvent::ContainerEvent {
                     job_id: job_id.clone(),
                     container_id: cid,
@@ -509,10 +511,16 @@ pub async fn run_account_worker(
                     status: "completed".to_string(),
                     error: None,
                 }).await;
+            } else if !is_done && completed_sent {
+                completed_sent = false;
+                let _ = tx.send(IpcEvent::ContainerEvent {
+                    job_id: job_id.clone(),
+                    container_id: cid,
+                    event: "spawned".to_string(),
+                    status: "running".to_string(),
+                    error: None,
+                }).await;
             }
-        }
-        if is_done {
-            break;
         }
     }
 

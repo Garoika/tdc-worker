@@ -315,7 +315,7 @@ async fn connect_and_serve(
                     let (ram_u, ram_t) = get_system_ram_mb();
                     crate::state_writer::save_state_to_disk(ram_u, ram_t);
                 } else if let IpcEvent::ContainerEvent { job_id, status, event, error, .. } = &evt {
-                    if status == "stopped" || status == "failed" || status == "completed" {
+                    if status == "stopped" || status == "failed" {
                         active_jobs.lock().await.remove(job_id);
                         crate::state_writer::remove_job(job_id);
                     } else if event == "error" {
