@@ -10,6 +10,13 @@ echo.
 set "SCRIPT_DIR=%~dp0"
 cd /d "%SCRIPT_DIR%"
 
+rem 0. Auto-increment BUILD_NUMBER
+if not exist "%SCRIPT_DIR%BUILD_NUMBER" echo 1>"%SCRIPT_DIR%BUILD_NUMBER"
+set /p BUILD_NUM=<"%SCRIPT_DIR%BUILD_NUMBER"
+set /a BUILD_NUM+=1
+echo !BUILD_NUM!>"%SCRIPT_DIR%BUILD_NUMBER"
+echo [0/3] Build number incremented to #!BUILD_NUM!
+
 rem 1. Build tdc-worker (headless farm engine)
 echo [1/3] Compiling tdc-worker (release)...
 cargo build --release --manifest-path "%SCRIPT_DIR%Cargo.toml"
@@ -49,7 +56,7 @@ exit /b 0
 :do_push
 echo.
 echo ===^> Committing and pushing to GitHub...
-git add tdc-worker.exe tdc-dashboard.exe start_worker.bat
+git add BUILD_NUMBER tdc-worker.exe tdc-dashboard.exe start_worker.bat
 git commit -m "chore(build): update windows worker binaries"
 git push origin RUSTerization
 echo ===^> Pushed to GitHub!

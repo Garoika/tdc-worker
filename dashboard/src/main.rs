@@ -117,9 +117,10 @@ impl eframe::App for TdcDashboardApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             // HEADER BAR
+            let build_num = include_str!("../../BUILD_NUMBER").trim();
             ui.horizontal(|ui| {
                 ui.label(semibold_text("⚡ Twitch Drops Cluster", 20.0, egui::Color32::from_rgb(155, 95, 255)));
-                ui.label(egui::RichText::new("• Worker Dashboard").size(14.5).color(egui::Color32::from_rgb(175, 180, 195)));
+                ui.label(egui::RichText::new(format!("• Worker Dashboard  [Build #{}]", build_num)).size(14.5).color(egui::Color32::from_rgb(175, 180, 195)));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if is_online {
@@ -480,9 +481,10 @@ fn configure_style(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result<()> {
+    let build_num = include_str!("../../BUILD_NUMBER").trim();
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Twitch Drops Cluster • Worker Dashboard")
+            .with_title(format!("Twitch Drops Cluster • Worker Dashboard [Build #{}]", build_num))
             .with_inner_size([720.0, 520.0])
             .with_min_inner_size([580.0, 380.0])
             .with_active(true),

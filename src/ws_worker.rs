@@ -180,7 +180,7 @@ fn is_cmd_available(cmd: &str) -> bool {
 pub async fn run_ws_worker() -> Result<()> {
     let cfg = load_worker_config();
 
-    info!("=== TDC Pure Rust Native Worker v0.2.0 ===");
+    info!("=== TDC Pure Rust Native Worker v0.2.0 (Build #{}) ===", include_str!("../BUILD_NUMBER").trim());
     info!("Master Server URL : {}", cfg.master_url);
     info!("Worker Token      : {}", if cfg.worker_token.is_empty() { "(empty)" } else { "********" });
 
