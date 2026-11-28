@@ -318,9 +318,11 @@ pub async fn run_monitor_loop(parent_pid: Option<u32>) -> anyhow::Result<()> {
             let cpu_bar = render_cpu_bar(st.cpu_percent.max(1.5), (cols / 10).clamp(6, 16));
 
             let build_num = include_str!("../BUILD_NUMBER").trim();
+            let worker_pid = parent_pid.filter(|&p| p > 0).unwrap_or(st.parent_pid);
+            let pid_str = if worker_pid > 0 { worker_pid.to_string() } else { "N/A".to_string() };
             lines.push(format!(
-                " {BOLD}Node:{RESET} {WHITE}{}{RESET} {status_badge}   {BOLD}PID:{RESET} {DIM}Running{RESET}   {BOLD}Uptime:{RESET} {WHITE}{}{RESET}   {BOLD}Time:{RESET} {DIM}{}{RESET}",
-                st.node_name, uptime_str, now_hms
+                " {BOLD}Node:{RESET} {WHITE}{}{RESET} {status_badge}   {BOLD}PID:{RESET} {WHITE}{}{RESET}   {BOLD}Uptime:{RESET} {WHITE}{}{RESET}   {BOLD}Time:{RESET} {DIM}{}{RESET}",
+                st.node_name, pid_str, uptime_str, now_hms
             ));
             lines.push(format!(
                 " {BOLD}CPU:{RESET}  {cpu_bar}   {BOLD}RAM:{RESET} {ram_str}   {BOLD}Capacity:{RESET} {WHITE}{}{RESET}   {BOLD}Build:{RESET} {CYAN}#{}{RESET}",
