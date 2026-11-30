@@ -209,6 +209,8 @@ pub async fn run_ws_worker() -> Result<()> {
         }
 
         crate::state_writer::update_connection_info(&cfg.master_url, false);
+        let (ram_used, ram_total) = get_system_ram_mb();
+        crate::state_writer::save_state_to_disk(ram_used, ram_total);
 
         tokio::time::sleep(Duration::from_secs(retry_delay)).await;
         retry_delay = (retry_delay * 2).min(30);
@@ -265,11 +267,20 @@ async fn connect_and_serve(
     ws_tx.send(Message::Text(sync_msg.to_string().into())).await?;
 
     let mut heartbeat_ticker = tokio::time::interval(Duration::from_secs(5));
+    let mut last_server_activity = tokio::time::Instant::now();
 
     loop {
         tokio::select! {
             // Heartbeat loop every 5s
             _ = heartbeat_ticker.tick() => {
+                if last_server_activity.elapsed() > Duration::from_secs(25) {
+                    warn!(
+                        "No HEARTBEAT_ACK/response from master for {}s (half-open connection). Forcing reconnect...",
+                        last_server_activity.elapsed().as_secs()
+                    );
+                    break;
+                }
+
                 let now_epoch = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -345,9 +356,17 @@ async fn connect_and_serve(
             // Incoming messages from Master Server
             Some(msg_res) = ws_rx.next() => {
                 let msg = match msg_res {
-                    Ok(Message::Text(txt)) => txt,
+                    Ok(Message::Text(txt)) => {
+                        last_server_activity = tokio::time::Instant::now();
+                        txt
+                    }
                     Ok(Message::Ping(data)) => {
+                        last_server_activity = tokio::time::Instant::now();
                         let _ = ws_tx.send(Message::Pong(data)).await;
+                        continue;
+                    }
+                    Ok(Message::Pong(_)) => {
+                        last_server_activity = tokio::time::Instant::now();
                         continue;
                     }
                     Ok(Message::Close(_)) => {
