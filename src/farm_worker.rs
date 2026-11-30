@@ -109,6 +109,53 @@ pub async fn run_account_worker(
     let mut current_streamer: Option<StreamerChannel> = None;
     let mut streamer_blacklist: HashMap<String, std::time::Instant> = HashMap::new();
     let mut completed_sent = false;
+    let mut last_telemetry: Option<TelemetryPayload> = None;
+
+    let emit_searching_telemetry = |event_tx: &Option<mpsc::Sender<IpcEvent>>,
+                                    last_telemetry: &Option<TelemetryPayload>,
+                                    job_id: &str,
+                                    account_id: &str,
+                                    acc_tag: &str,
+                                    target_game: &str| {
+        let event_tx = event_tx.clone();
+        let mut payload = last_telemetry.clone().unwrap_or_else(|| TelemetryPayload {
+            campaign_name: format!("{} Drop", target_game),
+            current_drop: "Searching...".to_string(),
+            drop_name: "Searching...".to_string(),
+            current_minutes: 0,
+            required_minutes: 0,
+            drop_watched: 0,
+            drop_required: 0,
+            campaign_watched: 0,
+            campaign_total: 0,
+            campaign_percentage: 0,
+            drop_index: 0,
+            drop_total: 0,
+            active_streamer: None,
+            is_actively_watching: false,
+            is_completed: false,
+            claimed_drops: None,
+        });
+        payload.active_streamer = None;
+        payload.is_actively_watching = false;
+        let job_id = job_id.to_string();
+        let account_id = account_id.to_string();
+        let acc_tag = acc_tag.to_string();
+        let target_game = target_game.to_string();
+        async move {
+            if let Some(tx) = &event_tx {
+                let cid = format!("proc_{}", &job_id[..8.min(job_id.len())]);
+                let _ = tx.send(IpcEvent::TelemetryUpdate {
+                    job_id,
+                    account_id,
+                    account_login: acc_tag,
+                    game: target_game,
+                    container_id: cid,
+                    telemetry: payload,
+                }).await;
+            }
+        }
+    };
 
     while !cancel_token.is_cancelled() {
         // Expire blacklisted streamers older than 15 minutes
@@ -136,6 +183,7 @@ pub async fn run_account_worker(
 
                 if chosen.is_none() {
                     warn!("[{}] None of priority streamers {:?} are available/live with drops for '{}'. Retrying in 60s...", acc_tag, priority_streamers, target_game);
+                    emit_searching_telemetry(&event_tx, &last_telemetry, &job_id, &account_id, &acc_tag, &target_game).await;
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     continue;
                 }
@@ -157,6 +205,7 @@ pub async fn run_account_worker(
 
                         if chosen.is_none() {
                             warn!("[{}] Found {} live streamer(s), but none are available or have active drops for '{}'. Retrying in 60s...", acc_tag, streamers.len(), target_game);
+                            emit_searching_telemetry(&event_tx, &last_telemetry, &job_id, &account_id, &acc_tag, &target_game).await;
                             tokio::time::sleep(Duration::from_secs(60)).await;
                             continue;
                         }
@@ -166,11 +215,13 @@ pub async fn run_account_worker(
                     }
                     Ok(_) => {
                         info!("[{}] No live streamers found for game '{}'. Retrying in 60s...", acc_tag, target_game);
+                        emit_searching_telemetry(&event_tx, &last_telemetry, &job_id, &account_id, &acc_tag, &target_game).await;
                         tokio::time::sleep(Duration::from_secs(60)).await;
                         continue;
                     }
                     Err(err) => {
                         warn!("[{}] Error searching streamers for '{}': {}. Retrying in 60s...", acc_tag, target_game, err);
+                        emit_searching_telemetry(&event_tx, &last_telemetry, &job_id, &account_id, &acc_tag, &target_game).await;
                         tokio::time::sleep(Duration::from_secs(60)).await;
                         continue;
                     }
@@ -250,6 +301,26 @@ pub async fn run_account_worker(
                                         }).await;
                                     }
 
+                                    let payload = TelemetryPayload {
+                                        campaign_name: init_camp_name,
+                                        current_drop: init_drop_name.clone(),
+                                        drop_name: init_drop_name,
+                                        current_minutes: init_drop_watched,
+                                        required_minutes: init_drop_required,
+                                        drop_watched: init_drop_watched,
+                                        drop_required: init_drop_required,
+                                        campaign_watched: init_camp_watched,
+                                        campaign_total: init_camp_total,
+                                        campaign_percentage: init_pct as i32,
+                                        drop_index: init_drop_idx,
+                                        drop_total: init_drop_tot,
+                                        active_streamer: Some(chosen_channel),
+                                        is_actively_watching: true,
+                                        is_completed: init_completed,
+                                        claimed_drops: init_claimed_drops,
+                                    };
+                                    last_telemetry = Some(payload.clone());
+
                                     if let Some(tx) = &event_tx {
                                         let cid = format!("proc_{}", &job_id[..8.min(job_id.len())]);
                                         let _ = tx.send(IpcEvent::ContainerEvent {
@@ -265,24 +336,7 @@ pub async fn run_account_worker(
                                             account_login: acc_tag.clone(),
                                             game: target_game.clone(),
                                             container_id: cid,
-                                            telemetry: TelemetryPayload {
-                                                campaign_name: init_camp_name,
-                                                current_drop: init_drop_name.clone(),
-                                                drop_name: init_drop_name,
-                                                current_minutes: init_drop_watched,
-                                                required_minutes: init_drop_required,
-                                                drop_watched: init_drop_watched,
-                                                drop_required: init_drop_required,
-                                                campaign_watched: init_camp_watched,
-                                                campaign_total: init_camp_total,
-                                                campaign_percentage: init_pct as i32,
-                                                drop_index: init_drop_idx,
-                                                drop_total: init_drop_tot,
-                                                active_streamer: Some(chosen_channel),
-                                                is_actively_watching: true,
-                                                is_completed: init_completed,
-                                                claimed_drops: init_claimed_drops,
-                                            },
+                                            telemetry: payload,
                                         }).await;
                                     }
                                 }
@@ -474,6 +528,26 @@ pub async fn run_account_worker(
         }
 
         // Send real-time telemetry to IPC stream
+        let payload = TelemetryPayload {
+            campaign_name: camp_name,
+            current_drop: drop_title.clone(),
+            drop_name: drop_title,
+            current_minutes: cur_drop_watched,
+            required_minutes: cur_drop_required,
+            drop_watched: cur_drop_watched,
+            drop_required: cur_drop_required,
+            campaign_watched: cur_camp_watched,
+            campaign_total: cur_camp_total,
+            campaign_percentage: camp_pct as i32,
+            drop_index: cur_drop_idx,
+            drop_total: cur_drop_tot,
+            active_streamer: Some(streamer.login.clone()),
+            is_actively_watching: true,
+            is_completed: is_done,
+            claimed_drops: cur_claimed_drops,
+        };
+        last_telemetry = Some(payload.clone());
+
         if let Some(tx) = &event_tx {
             let cid = format!("proc_{}", &job_id[..8.min(job_id.len())]);
             let _ = tx.send(IpcEvent::TelemetryUpdate {
@@ -482,24 +556,7 @@ pub async fn run_account_worker(
                 account_login: acc_tag.clone(),
                 game: target_game.clone(),
                 container_id: cid.clone(),
-                telemetry: TelemetryPayload {
-                    campaign_name: camp_name,
-                    current_drop: drop_title.clone(),
-                    drop_name: drop_title,
-                    current_minutes: cur_drop_watched,
-                    required_minutes: cur_drop_required,
-                    drop_watched: cur_drop_watched,
-                    drop_required: cur_drop_required,
-                    campaign_watched: cur_camp_watched,
-                    campaign_total: cur_camp_total,
-                    campaign_percentage: camp_pct as i32,
-                    drop_index: cur_drop_idx,
-                    drop_total: cur_drop_tot,
-                    active_streamer: Some(streamer.login.clone()),
-                    is_actively_watching: true,
-                    is_completed: is_done,
-                    claimed_drops: cur_claimed_drops,
-                },
+                telemetry: payload,
             }).await;
 
             if is_done && !completed_sent {

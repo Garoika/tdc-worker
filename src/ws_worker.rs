@@ -485,8 +485,8 @@ async fn connect_and_serve(
                         let _ = ws_tx.send(Message::Text(spawned_evt.to_string().into())).await;
                     }
                     ServerMessage::StopContainer { job_id, container_id, account_id, login } => {
-                        let mut target_jid = job_id;
                         let mut lock = active_jobs.lock().await;
+                        let mut target_jid = job_id.filter(|jid| lock.contains_key(jid));
 
                         if target_jid.is_none() && container_id.is_some() {
                             let cid_val = container_id.as_ref().unwrap();
