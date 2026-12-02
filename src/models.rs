@@ -67,6 +67,8 @@ pub struct ClaimedDropItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CampaignProgressInfo {
+    #[serde(default)]
+    pub campaign_id: String,
     pub campaign_name: String,
     pub campaign_watched: i32,
     pub campaign_total: i32,
@@ -79,6 +81,8 @@ pub struct CampaignProgressInfo {
     pub is_completed: bool,
     #[serde(default)]
     pub earned_drops: Vec<ClaimedDropItem>,
+    #[serde(default)]
+    pub completed_campaign_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

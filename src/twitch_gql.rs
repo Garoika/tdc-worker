@@ -10,10 +10,16 @@ use crate::models::{CampaignProgressInfo, DropCurrentSession, PlaybackToken, Str
 pub const TWITCH_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 pub const GQL_URL: &str = "https://gql.twitch.tv/gql";
 
+#[derive(Clone, Debug)]
+struct CachedChannelCampaign {
+    id: String,
+    game_names: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct TwitchGqlClient {
     http: reqwest::Client,
-    drops_cache: Arc<RwLock<HashMap<String, (Instant, bool)>>>,
+    drops_cache: Arc<RwLock<HashMap<String, (Instant, Vec<CachedChannelCampaign>)>>>,
     streamer_cache: Arc<RwLock<HashMap<String, (Instant, Option<StreamerChannel>)>>>,
     auth_semaphore: Arc<Semaphore>,
 }
@@ -385,6 +391,25 @@ impl TwitchGqlClient {
         Ok(Self::parse_inventory_campaign_info(&json_val, target_game))
     }
 
+    fn collect_earned_drops(drops: &[&Value], campaign_name: &str) -> Vec<crate::models::ClaimedDropItem> {
+        let mut earned_drops = Vec::new();
+        for d in drops {
+            let req = d.get("requiredMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let cur = d.pointer("/self/currentMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let is_claimed = d.pointer("/self/isClaimed").and_then(|v| v.as_bool()).unwrap_or(false);
+            if is_claimed || (req > 0 && cur >= req) {
+                let name = Self::extract_drop_item_name(d);
+                let drop_id = d.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
+                earned_drops.push(crate::models::ClaimedDropItem {
+                    drop_name: name,
+                    drop_id,
+                    campaign_name: Some(campaign_name.to_string()),
+                });
+            }
+        }
+        earned_drops
+    }
+
     pub fn parse_inventory_campaign_info(json_val: &Value, target_game: &str) -> Option<CampaignProgressInfo> {
         let campaigns = match json_val.pointer("/data/currentUser/inventory/dropCampaignsInProgress") {
             Some(Value::Array(arr)) => arr,
@@ -394,6 +419,7 @@ impl TwitchGqlClient {
         let target_clean = target_game.trim().to_lowercase();
         let mut best_campaign = None;
         let mut best_score = 0;
+        let mut completed_campaign_ids = Vec::new();
 
         for c in campaigns {
             let g_name = c.pointer("/game/name").and_then(|v| v.as_str()).unwrap_or_default().to_lowercase();
@@ -407,8 +433,8 @@ impl TwitchGqlClient {
                 let is_active = status.eq_ignore_ascii_case("ACTIVE");
                 let is_expired = status.eq_ignore_ascii_case("EXPIRED");
 
-                let has_uncompleted_drop = c.get("timeBasedDrops")
-                    .and_then(|v| v.as_array())
+                let drops_arr = c.get("timeBasedDrops").and_then(|v| v.as_array());
+                let has_uncompleted_drop = drops_arr
                     .map(|drops| {
                         drops.iter().any(|d| {
                             let req = d.get("requiredMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -418,6 +444,15 @@ impl TwitchGqlClient {
                         })
                     })
                     .unwrap_or(false);
+
+                if !has_uncompleted_drop && drops_arr.map(|d| !d.is_empty()).unwrap_or(false) {
+                    if let Some(cid) = c.get("id").and_then(|v| v.as_str()) {
+                        let cid_s = cid.trim().to_string();
+                        if !cid_s.is_empty() && !completed_campaign_ids.contains(&cid_s) {
+                            completed_campaign_ids.push(cid_s);
+                        }
+                    }
+                }
 
                 let score = if is_active && has_uncompleted_drop {
                     4
@@ -432,9 +467,6 @@ impl TwitchGqlClient {
                 if score > best_score {
                     best_score = score;
                     best_campaign = Some(c);
-                    if score == 4 {
-                        break;
-                    }
                 }
             }
         }
@@ -444,89 +476,77 @@ impl TwitchGqlClient {
             None => return None,
         };
 
+        let campaign_id = c.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
         let campaign_name = c.get("name").and_then(|v| v.as_str()).unwrap_or("Drops Campaign").to_string();
         let drops = match c.get("timeBasedDrops").and_then(|v| v.as_array()) {
             Some(d) if !d.is_empty() => d,
             _ => return None,
         };
 
-        let is_cumulative = drops.len() > 1 && {
-            let req0 = drops[0].get("requiredMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0);
-            let req1 = drops[1].get("requiredMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0);
-            req1 > req0
-        };
+        // Sort a view by requiredMinutesWatched so unordered GQL arrays (e.g. Overwatch tiers) track monotonically
+        let mut sorted_drops: Vec<&Value> = drops.iter().collect();
+        sorted_drops.sort_by_key(|d| d.get("requiredMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0));
+
+        let min_req = sorted_drops.first().and_then(|d| d.get("requiredMinutesWatched")).and_then(|v| v.as_i64()).unwrap_or(0);
+        let max_req = sorted_drops.last().and_then(|d| d.get("requiredMinutesWatched")).and_then(|v| v.as_i64()).unwrap_or(0);
+        let is_cumulative = sorted_drops.len() > 1 && max_req > min_req;
+
+        let all_done = sorted_drops.iter().all(|d| {
+            let req = d.get("requiredMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let cur = d.pointer("/self/currentMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let is_claimed = d.pointer("/self/isClaimed").and_then(|v| v.as_bool()).unwrap_or(false);
+            is_claimed || cur >= req
+        });
+
+        let earned_drops = Self::collect_earned_drops(&sorted_drops, &campaign_name);
 
         if is_cumulative {
-            let last_req = drops.last()
-                .and_then(|d| d.get("requiredMinutesWatched"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0) as i32;
-            let campaign_total = last_req.max(1);
+            let campaign_total = (max_req as i32).max(1);
 
-            let mut max_watched = 0;
-            for d in drops {
-                let w = d.pointer("/self/currentMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                if w > max_watched {
-                    max_watched = w;
-                }
-            }
+            let max_watched = sorted_drops
+                .iter()
+                .filter_map(|d| d.pointer("/self/currentMinutesWatched").and_then(|v| v.as_i64()))
+                .max()
+                .unwrap_or(0) as i32;
             let campaign_watched = max_watched.min(campaign_total);
             let campaign_percentage = ((campaign_watched as f64 / campaign_total as f64) * 100.0).round() as i32;
 
-            let mut active_drop_name = Self::extract_drop_item_name(&drops[0]);
+            let mut active_drop_name = Self::extract_drop_item_name(sorted_drops[0]);
             let mut drop_index = 1;
-            let first_req = drops[0].get("requiredMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(60) as i32;
-            let mut drop_required = first_req;
+            let mut drop_required = (min_req as i32).max(1);
             let mut drop_watched = campaign_watched.min(drop_required);
 
-            let mut all_done = true;
-            for (i, d) in drops.iter().enumerate() {
+            for (i, d) in sorted_drops.iter().enumerate() {
                 let req = d.get("requiredMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                 let cur = d.pointer("/self/currentMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                 let is_claimed = d.pointer("/self/isClaimed").and_then(|v| v.as_bool()).unwrap_or(false);
 
-                let prev_req = if i == 0 {
-                    0
-                } else {
-                    drops[i - 1].get("requiredMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0) as i32
-                };
+                let prev_req = sorted_drops[..i]
+                    .iter()
+                    .filter_map(|pd| pd.get("requiredMinutesWatched").and_then(|v| v.as_i64()))
+                    .map(|v| v as i32)
+                    .filter(|&r| r < req)
+                    .max()
+                    .unwrap_or(0);
                 let cur_segment_req = (req - prev_req).max(1);
 
                 if !is_claimed && cur < req {
-                    all_done = false;
                     active_drop_name = Self::extract_drop_item_name(d);
                     drop_index = (i + 1) as i32;
                     drop_required = cur_segment_req;
-                    drop_watched = (campaign_watched - prev_req).max(0).min(drop_required);
+                    let raw_w = if cur >= prev_req { cur - prev_req } else { cur };
+                    drop_watched = raw_w.max(0).min(drop_required);
                     break;
-                } else if i == drops.len() - 1 {
+                } else if i == sorted_drops.len() - 1 {
                     active_drop_name = Self::extract_drop_item_name(d);
-                    drop_index = drops.len() as i32;
+                    drop_index = sorted_drops.len() as i32;
                     drop_required = cur_segment_req;
                     drop_watched = cur_segment_req;
-                    if !is_claimed && cur < req {
-                        all_done = false;
-                    }
-                }
-            }
-
-            let mut earned_drops = Vec::new();
-            for d in drops {
-                let req = d.get("requiredMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let cur = d.pointer("/self/currentMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let is_claimed = d.pointer("/self/isClaimed").and_then(|v| v.as_bool()).unwrap_or(false);
-                if is_claimed || (req > 0 && cur >= req) {
-                    let name = Self::extract_drop_item_name(d);
-                    let drop_id = d.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    earned_drops.push(crate::models::ClaimedDropItem {
-                        drop_name: name,
-                        drop_id,
-                        campaign_name: Some(campaign_name.clone()),
-                    });
                 }
             }
 
             Some(CampaignProgressInfo {
+                campaign_id,
                 campaign_name,
                 campaign_watched,
                 campaign_total,
@@ -535,21 +555,21 @@ impl TwitchGqlClient {
                 drop_watched,
                 drop_required,
                 drop_index,
-                drop_total: drops.len() as i32,
-                is_completed: all_done || campaign_watched >= campaign_total,
+                drop_total: sorted_drops.len() as i32,
+                is_completed: all_done,
                 earned_drops,
+                completed_campaign_ids,
             })
         } else {
             let mut campaign_total = 0;
             let mut campaign_watched = 0;
-            let mut all_done = true;
             let mut active_idx = 1;
-            let mut active_name = Self::extract_drop_item_name(&drops[0]);
-            let mut active_req = drops[0].get("requiredMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(60) as i32;
-            let mut active_watched = drops[0].pointer("/self/currentMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let mut active_name = Self::extract_drop_item_name(sorted_drops[0]);
+            let mut active_req = sorted_drops[0].get("requiredMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(60) as i32;
+            let mut active_watched = sorted_drops[0].pointer("/self/currentMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
             let mut found_active = false;
 
-            for (i, d) in drops.iter().enumerate() {
+            for (i, d) in sorted_drops.iter().enumerate() {
                 let req = d.get("requiredMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                 let cur = d.pointer("/self/currentMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                 let is_claimed = d.pointer("/self/isClaimed").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -564,32 +584,13 @@ impl TwitchGqlClient {
                     active_req = req;
                     active_watched = cur;
                 }
-
-                if !is_claimed && cur < req {
-                    all_done = false;
-                }
             }
 
             campaign_total = campaign_total.max(1);
             let campaign_percentage = ((campaign_watched as f64 / campaign_total as f64) * 100.0).round() as i32;
 
-            let mut earned_drops = Vec::new();
-            for d in drops {
-                let req = d.get("requiredMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let cur = d.pointer("/self/currentMinutesWatched").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                let is_claimed = d.pointer("/self/isClaimed").and_then(|v| v.as_bool()).unwrap_or(false);
-                if is_claimed || (req > 0 && cur >= req) {
-                    let name = Self::extract_drop_item_name(d);
-                    let drop_id = d.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    earned_drops.push(crate::models::ClaimedDropItem {
-                        drop_name: name,
-                        drop_id,
-                        campaign_name: Some(campaign_name.clone()),
-                    });
-                }
-            }
-
             Some(CampaignProgressInfo {
+                campaign_id,
                 campaign_name,
                 campaign_watched,
                 campaign_total,
@@ -598,20 +599,30 @@ impl TwitchGqlClient {
                 drop_watched: active_watched,
                 drop_required: active_req,
                 drop_index: active_idx,
-                drop_total: drops.len() as i32,
-                is_completed: all_done || campaign_watched >= campaign_total,
+                drop_total: sorted_drops.len() as i32,
+                is_completed: all_done,
                 earned_drops,
+                completed_campaign_ids,
             })
         }
     }
 
-    pub async fn verify_channel_drops(&self, auth_token: &str, channel_id: &str, target_game: &str) -> bool {
-        // Fast path: check shared cache (valid for 10 minutes)
+    pub async fn fetch_channel_drop_campaigns(&self, auth_token: &str, channel_id: &str, target_game: &str) -> Vec<String> {
+        let target_lower = target_game.trim().to_lowercase();
+        let match_games = |game_names: &[String]| -> bool {
+            game_names.iter().any(|gn| !gn.is_empty() && (gn.contains(&target_lower) || target_lower.contains(gn)))
+        };
+
+        // Fast path: check shared cache (valid for 60s so new campaigns appear promptly without hammering GQL)
         {
             let cache = self.drops_cache.read().await;
-            if let Some((inserted, has_drops)) = cache.get(channel_id) {
-                if inserted.elapsed() < std::time::Duration::from_secs(600) {
-                    return *has_drops;
+            if let Some((inserted, cached_campaigns)) = cache.get(channel_id) {
+                if inserted.elapsed() < std::time::Duration::from_secs(60) {
+                    return cached_campaigns
+                        .iter()
+                        .filter(|c| match_games(&c.game_names))
+                        .map(|c| c.id.clone())
+                        .collect();
                 }
             }
         }
@@ -629,7 +640,9 @@ impl TwitchGqlClient {
             }
         });
 
-        let mut has_drops = false;
+        let mut channel_campaigns: Vec<CachedChannelCampaign> = Vec::new();
+        let mut parsed_ok = false;
+
         if let Ok(resp) = self.http.post(GQL_URL)
             .headers(Self::headers(auth_token))
             .json(&body)
@@ -638,50 +651,55 @@ impl TwitchGqlClient {
         {
             if let Ok(json_val) = resp.json::<Value>().await {
                 if let Some(campaigns) = json_val.pointer("/data/channelDropCampaigns").and_then(|v| v.as_array()) {
-                    let target_lower = target_game.trim().to_lowercase();
+                    parsed_ok = true;
                     for c in campaigns {
-                        let game_name = c.pointer("/game/name").and_then(|v| v.as_str()).unwrap_or_default().to_lowercase();
-                        let mut game_matches = !game_name.is_empty() && (game_name.contains(&target_lower) || target_lower.contains(&game_name));
+                        let cid = c.get("id").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
+                        if cid.is_empty() {
+                            continue;
+                        }
+                        let mut game_names: Vec<String> = Vec::new();
+                        let top_game = c.pointer("/game/name").and_then(|v| v.as_str()).unwrap_or_default().trim().to_lowercase();
 
+                        let mut has_watch_criteria = false;
                         if let Some(reward_groups) = c.get("rewardGroups").and_then(|v| v.as_array()) {
                             for rg in reward_groups {
                                 let req_type = rg.pointer("/progressCriteria/requirementType").and_then(|v| v.as_str()).unwrap_or_default();
                                 if !req_type.eq_ignore_ascii_case("WATCH") {
                                     continue;
                                 }
-
-                                if !game_matches {
-                                    if let Some(cats) = rg.pointer("/progressCriteria/categories").and_then(|v| v.as_array()) {
-                                        for cat in cats {
-                                            let cat_name = cat.get("displayName").and_then(|v| v.as_str()).unwrap_or_default().to_lowercase();
-                                            if !cat_name.is_empty() && (cat_name.contains(&target_lower) || target_lower.contains(&cat_name)) {
-                                                game_matches = true;
-                                                break;
-                                            }
+                                has_watch_criteria = true;
+                                if let Some(cats) = rg.pointer("/progressCriteria/categories").and_then(|v| v.as_array()) {
+                                    for cat in cats {
+                                        let cat_name = cat.get("displayName").and_then(|v| v.as_str()).unwrap_or_default().trim().to_lowercase();
+                                        if !cat_name.is_empty() && !game_names.contains(&cat_name) {
+                                            game_names.push(cat_name);
                                         }
                                     }
-                                }
-
-                                if game_matches {
-                                    has_drops = true;
-                                    break;
                                 }
                             }
                         }
 
-                        if has_drops {
-                            break;
+                        if has_watch_criteria {
+                            if !top_game.is_empty() && !game_names.contains(&top_game) {
+                                game_names.push(top_game);
+                            }
+                            channel_campaigns.push(CachedChannelCampaign { id: cid, game_names });
                         }
                     }
                 }
             }
         }
 
-        // Cache the result
-        let mut cache = self.drops_cache.write().await;
-        cache.insert(channel_id.to_string(), (Instant::now(), has_drops));
+        if parsed_ok {
+            let mut cache = self.drops_cache.write().await;
+            cache.insert(channel_id.to_string(), (Instant::now(), channel_campaigns.clone()));
+        }
 
-        has_drops
+        channel_campaigns
+            .into_iter()
+            .filter(|c| match_games(&c.game_names))
+            .map(|c| c.id)
+            .collect()
     }
 
     pub async fn fetch_streamers_for_game(&self, auth_token: &str, game_slug: &str) -> Result<Vec<StreamerChannel>> {
@@ -855,5 +873,52 @@ mod tests {
 
         let res3 = TwitchGqlClient::parse_inventory_campaign_info(&payload_stage3, "Escape from Tarkov").unwrap();
         assert_eq!(res3.is_completed, true);
+        assert_eq!(res3.completed_campaign_ids, vec!["camp_Campaign 1", "camp_Campaign 2", "camp_Campaign 3"]);
+    }
+
+    #[test]
+    fn test_unsorted_multi_tier_campaign_overwatch() {
+        // Exact unordered shape returned by Twitch GQL for World Finals Days 1 & 2
+        let camp_in_progress = json!({
+            "id": "06f04566-15ae-4c10-9377-559bc2c058fd",
+            "name": "World Finals Days 1 & 2",
+            "status": "ACTIVE",
+            "game": { "id": "515025", "name": "Overwatch" },
+            "timeBasedDrops": [
+                { "id": "d0", "name": "Har Gow Weapon Charm", "requiredMinutesWatched": 420, "benefitEdges": [], "self": { "currentMinutesWatched": 420, "isClaimed": false } },
+                { "id": "d1", "name": "Esports Loot Box", "requiredMinutesWatched": 480, "benefitEdges": [], "self": { "currentMinutesWatched": 442, "isClaimed": false } },
+                { "id": "d2", "name": "200 Cheer", "requiredMinutesWatched": 30, "benefitEdges": [], "self": { "currentMinutesWatched": 30, "isClaimed": false } },
+                { "id": "d3", "name": "100 Comp", "requiredMinutesWatched": 60, "benefitEdges": [], "self": { "currentMinutesWatched": 60, "isClaimed": false } },
+                { "id": "d4", "name": "Spray", "requiredMinutesWatched": 120, "benefitEdges": [], "self": { "currentMinutesWatched": 120, "isClaimed": false } },
+                { "id": "d5", "name": "Card", "requiredMinutesWatched": 180, "benefitEdges": [], "self": { "currentMinutesWatched": 180, "isClaimed": false } },
+                { "id": "d6", "name": "Box 2", "requiredMinutesWatched": 300, "benefitEdges": [], "self": { "currentMinutesWatched": 300, "isClaimed": false } },
+                { "id": "d7", "name": "Spray 2", "requiredMinutesWatched": 330, "benefitEdges": [], "self": { "currentMinutesWatched": 330, "isClaimed": false } },
+                { "id": "d8", "name": "Points 2", "requiredMinutesWatched": 360, "benefitEdges": [], "self": { "currentMinutesWatched": 360, "isClaimed": false } },
+                { "id": "d9", "name": "Card 2", "requiredMinutesWatched": 390, "benefitEdges": [], "self": { "currentMinutesWatched": 390, "isClaimed": false } }
+            ]
+        });
+        let payload = json!({
+            "data": { "currentUser": { "inventory": { "dropCampaignsInProgress": [camp_in_progress] } } }
+        });
+
+        let res = TwitchGqlClient::parse_inventory_campaign_info(&payload, "Overwatch 2").unwrap();
+        assert_eq!(res.campaign_id, "06f04566-15ae-4c10-9377-559bc2c058fd");
+        assert_eq!(res.campaign_total, 480);
+        assert_eq!(res.campaign_watched, 442);
+        assert_eq!(res.drop_index, 10);
+        assert_eq!(res.drop_total, 10);
+        assert_eq!(res.drop_name, "Esports Loot Box");
+        assert_eq!(res.drop_watched, 22);
+        assert_eq!(res.drop_required, 60);
+        assert!(!res.is_completed);
+        assert!(res.completed_campaign_ids.is_empty());
+
+        // When final drop hits 480/480, campaign becomes completed
+        let mut payload_done = payload;
+        payload_done["data"]["currentUser"]["inventory"]["dropCampaignsInProgress"][0]["timeBasedDrops"][1]["self"]["currentMinutesWatched"] = json!(480);
+        let res_done = TwitchGqlClient::parse_inventory_campaign_info(&payload_done, "Overwatch 2").unwrap();
+        assert!(res_done.is_completed);
+        assert_eq!(res_done.campaign_watched, 480);
+        assert_eq!(res_done.completed_campaign_ids, vec!["06f04566-15ae-4c10-9377-559bc2c058fd"]);
     }
 }
