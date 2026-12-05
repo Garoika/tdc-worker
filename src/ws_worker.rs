@@ -267,6 +267,7 @@ async fn connect_and_serve(
     ws_tx.send(Message::Text(sync_msg.to_string().into())).await?;
 
     let mut heartbeat_ticker = tokio::time::interval(Duration::from_secs(5));
+    let mut sync_ticker = tokio::time::interval(Duration::from_secs(300));
     let mut last_server_activity = tokio::time::Instant::now();
 
     loop {
@@ -304,6 +305,21 @@ async fn connect_and_serve(
                 if let Err(e) = ws_tx.send(Message::Text(hb.to_string().into())).await {
                     warn!("Failed to send heartbeat: {}", e);
                     break;
+                }
+            }
+
+            // Lightweight job list sync every 5 minutes (and on connect)
+            _ = sync_ticker.tick() => {
+                let job_ids: Vec<String> = active_jobs.lock().await.keys().cloned().collect();
+                if !job_ids.is_empty() {
+                    let sync_msg = json!({
+                        "type": "SYNC_JOBS",
+                        "job_ids": job_ids,
+                    });
+                    if let Err(e) = ws_tx.send(Message::Text(sync_msg.to_string().into())).await {
+                        warn!("Failed to send SYNC_JOBS: {}", e);
+                        break;
+                    }
                 }
             }
 
