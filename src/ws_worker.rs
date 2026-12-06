@@ -311,6 +311,8 @@ async fn connect_and_serve(
             // Lightweight job list sync every 5 minutes (and on connect)
             _ = sync_ticker.tick() => {
                 let job_ids: Vec<String> = active_jobs.lock().await.keys().cloned().collect();
+                let active_set: std::collections::HashSet<String> = job_ids.iter().cloned().collect();
+                crate::state_writer::retain_jobs(&active_set);
                 if !job_ids.is_empty() {
                     let sync_msg = json!({
                         "type": "SYNC_JOBS",
@@ -326,6 +328,9 @@ async fn connect_and_serve(
             // Outgoing telemetry & status events from active accounts
             Some(evt) = event_rx.recv() => {
                 if let IpcEvent::TelemetryUpdate { job_id, account_login, game, telemetry, .. } = &evt {
+                    if !active_jobs.lock().await.contains_key(job_id) {
+                        continue;
+                    }
                     crate::state_writer::record_telemetry(
                         job_id,
                         account_login,

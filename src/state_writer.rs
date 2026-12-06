@@ -281,6 +281,15 @@ pub fn remove_job(job_id: &str) {
     }
 }
 
+pub fn retain_jobs(active_ids: &std::collections::HashSet<String>) {
+    if let Ok(mut t) = get_tracker().lock() {
+        let stale: Vec<String> = t.accounts.keys().filter(|k| !active_ids.contains(*k)).cloned().collect();
+        for k in stale {
+            t.remove(&k);
+        }
+    }
+}
+
 pub fn record_error(job_id: &str, err_msg: &str) {
     if let Ok(mut t) = get_tracker().lock() {
         let (login, game) = if let Some(acc) = t.accounts.get_mut(job_id) {
