@@ -346,6 +346,7 @@ impl TwitchGqlClient {
         &self,
         auth_token: &str,
         target_game: &str,
+        active_channel: Option<&str>,
     ) -> Result<Option<CampaignProgressInfo>> {
         let body = json!({
             "query": r#"query InventoryQuery {
@@ -355,6 +356,12 @@ impl TwitchGqlClient {
                     id
                     name
                     status
+                    allow {
+                      isEnabled
+                      channels {
+                        name
+                      }
+                    }
                     game {
                       id
                       name
@@ -388,7 +395,7 @@ impl TwitchGqlClient {
             .context("Error requesting InventoryQuery")?;
 
         let json_val: Value = resp.json().await.context("Invalid InventoryQuery response")?;
-        Ok(Self::parse_inventory_campaign_info(&json_val, target_game))
+        Ok(Self::parse_inventory_campaign_info(&json_val, target_game, active_channel))
     }
 
     fn collect_earned_drops(drops: &[&Value], campaign_name: &str) -> Vec<crate::models::ClaimedDropItem> {
@@ -410,7 +417,7 @@ impl TwitchGqlClient {
         earned_drops
     }
 
-    pub fn parse_inventory_campaign_info(json_val: &Value, target_game: &str) -> Option<CampaignProgressInfo> {
+    pub fn parse_inventory_campaign_info(json_val: &Value, target_game: &str, active_channel: Option<&str>) -> Option<CampaignProgressInfo> {
         let campaigns = match json_val.pointer("/data/currentUser/inventory/dropCampaignsInProgress") {
             Some(Value::Array(arr)) => arr,
             _ => return None,
@@ -454,7 +461,7 @@ impl TwitchGqlClient {
                     }
                 }
 
-                let score = if is_active && has_uncompleted_drop {
+                let base_score = if is_active && has_uncompleted_drop {
                     4
                 } else if is_active {
                     3
@@ -463,6 +470,19 @@ impl TwitchGqlClient {
                 } else {
                     1
                 };
+                let allow_enabled = c.pointer("/allow/isEnabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                let allow_channels = c.pointer("/allow/channels").and_then(|v| v.as_array());
+                let channel_bonus = match (active_channel, allow_channels) {
+                    (Some(ch), Some(chans)) if allow_enabled && !chans.is_empty() => {
+                        if chans.iter().any(|x| x.get("name").and_then(|v| v.as_str()).is_some_and(|n| n.eq_ignore_ascii_case(ch))) {
+                            10
+                        } else {
+                            0
+                        }
+                    }
+                    _ => 5,
+                };
+                let score = base_score + channel_bonus;
 
                 if score > best_score {
                     best_score = score;
@@ -827,7 +847,7 @@ mod tests {
         });
 
         // Stage 1: Campaign 1 is finished, Campaign 2 is active
-        let res1 = TwitchGqlClient::parse_inventory_campaign_info(&payload_stage1, "Escape from Tarkov").unwrap();
+        let res1 = TwitchGqlClient::parse_inventory_campaign_info(&payload_stage1, "Escape from Tarkov", None).unwrap();
         assert_eq!(res1.campaign_name, "Campaign 2");
         assert_eq!(res1.campaign_watched, 30);
         assert_eq!(res1.campaign_total, 60);
@@ -849,7 +869,7 @@ mod tests {
             }
         });
 
-        let res2 = TwitchGqlClient::parse_inventory_campaign_info(&payload_stage2, "Escape from Tarkov").unwrap();
+        let res2 = TwitchGqlClient::parse_inventory_campaign_info(&payload_stage2, "Escape from Tarkov", None).unwrap();
         assert_eq!(res2.campaign_name, "Campaign 3");
         assert_eq!(res2.campaign_watched, 0);
         assert_eq!(res2.campaign_total, 60);
@@ -871,7 +891,7 @@ mod tests {
             }
         });
 
-        let res3 = TwitchGqlClient::parse_inventory_campaign_info(&payload_stage3, "Escape from Tarkov").unwrap();
+        let res3 = TwitchGqlClient::parse_inventory_campaign_info(&payload_stage3, "Escape from Tarkov", None).unwrap();
         assert_eq!(res3.is_completed, true);
         assert_eq!(res3.completed_campaign_ids, vec!["camp_Campaign 1", "camp_Campaign 2", "camp_Campaign 3"]);
     }
@@ -901,7 +921,7 @@ mod tests {
             "data": { "currentUser": { "inventory": { "dropCampaignsInProgress": [camp_in_progress] } } }
         });
 
-        let res = TwitchGqlClient::parse_inventory_campaign_info(&payload, "Overwatch 2").unwrap();
+        let res = TwitchGqlClient::parse_inventory_campaign_info(&payload, "Overwatch 2", None).unwrap();
         assert_eq!(res.campaign_id, "06f04566-15ae-4c10-9377-559bc2c058fd");
         assert_eq!(res.campaign_total, 480);
         assert_eq!(res.campaign_watched, 442);
@@ -916,7 +936,7 @@ mod tests {
         // When final drop hits 480/480, campaign becomes completed
         let mut payload_done = payload;
         payload_done["data"]["currentUser"]["inventory"]["dropCampaignsInProgress"][0]["timeBasedDrops"][1]["self"]["currentMinutesWatched"] = json!(480);
-        let res_done = TwitchGqlClient::parse_inventory_campaign_info(&payload_done, "Overwatch 2").unwrap();
+        let res_done = TwitchGqlClient::parse_inventory_campaign_info(&payload_done, "Overwatch 2", None).unwrap();
         assert!(res_done.is_completed);
         assert_eq!(res_done.campaign_watched, 480);
         assert_eq!(res_done.completed_campaign_ids, vec!["06f04566-15ae-4c10-9377-559bc2c058fd"]);

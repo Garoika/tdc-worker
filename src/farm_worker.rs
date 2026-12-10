@@ -210,7 +210,7 @@ pub async fn run_account_worker(
             let mut inv_has_uncompleted = false;
             let mut inv_all_done = false;
 
-            if let Ok(Some(camp_info)) = gql.fetch_inventory_campaign_progress(&account.auth_token, &target_game).await {
+            if let Ok(Some(camp_info)) = gql.fetch_inventory_campaign_progress(&account.auth_token, &target_game, None).await {
                 for cid in &camp_info.completed_campaign_ids {
                     completed_campaign_ids.insert(cid.clone());
                 }
@@ -377,7 +377,7 @@ pub async fn run_account_worker(
                             let mut init_completed = false;
                             let mut init_claimed_drops = None;
 
-                            if let Ok(Some(camp_info)) = gql.fetch_inventory_campaign_progress(&account.auth_token, &target_game).await {
+                            if let Ok(Some(camp_info)) = gql.fetch_inventory_campaign_progress(&account.auth_token, &target_game, Some(chosen_channel.as_str())).await {
                                 for cid in &camp_info.completed_campaign_ids {
                                     completed_campaign_ids.insert(cid.clone());
                                 }
@@ -571,7 +571,7 @@ pub async fn run_account_worker(
         let mut is_done = false;
         let mut cur_claimed_drops = None;
 
-        if let Ok(Some(camp_info)) = gql.fetch_inventory_campaign_progress(&account.auth_token, &target_game).await {
+        if let Ok(Some(camp_info)) = gql.fetch_inventory_campaign_progress(&account.auth_token, &target_game, current_streamer.as_ref().map(|s| s.login.as_str())).await {
             for cid in &camp_info.completed_campaign_ids {
                 completed_campaign_ids.insert(cid.clone());
             }
