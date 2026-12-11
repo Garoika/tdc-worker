@@ -27,7 +27,7 @@ if [ "$1" == "--push" ] || [ "$1" == "-p" ]; then
     echo "===> Committing and pushing to GitHub..."
     git add BUILD_NUMBER tdc-worker tdc-dashboard start_worker.sh
     git commit -m "chore(build): update linux worker binaries"
-    git push origin RUSTerization
+    git push origin HEAD
     echo "===> Pushed to GitHub!"
 fi
 

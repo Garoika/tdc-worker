@@ -10,8 +10,12 @@ fi
 
 while true; do
     if [ -d ".git" ]; then
-        git fetch origin RUSTerization --quiet 2>/dev/null || true
-        git reset --hard origin/RUSTerization --quiet 2>/dev/null || true
+        BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")
+        if [ -z "$BRANCH" ] || [ "$BRANCH" = "HEAD" ]; then
+            BRANCH="main"
+        fi
+        git fetch origin "$BRANCH" --quiet 2>/dev/null || true
+        git reset --hard "origin/$BRANCH" --quiet 2>/dev/null || true
     fi
 
     if [ -f "tdc-worker" ]; then

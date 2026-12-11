@@ -58,7 +58,7 @@ echo.
 echo ===^> Committing and pushing to GitHub...
 git add BUILD_NUMBER tdc-worker.exe tdc-dashboard.exe start_worker.bat
 git commit -m "chore(build): update windows worker binaries"
-git push origin RUSTerization
+git push origin HEAD
 echo ===^> Pushed to GitHub!
 echo.
 echo Done!

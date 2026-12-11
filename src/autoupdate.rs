@@ -40,7 +40,7 @@ async fn detect_git_branch() -> String {
             }
         }
     }
-    "RUSTerization".to_string()
+    "main".to_string()
 }
 
 async fn update_via_git() -> anyhow::Result<bool> {
@@ -105,7 +105,7 @@ async fn update_via_api() -> anyhow::Result<bool> {
         .timeout(Duration::from_secs(10))
         .build()?;
 
-    let url = "https://api.github.com/repos/Garoika/tdc-worker/commits/RUSTerization";
+    let url = "https://api.github.com/repos/Garoika/tdc-worker/commits/main";
     let resp = client
         .get(url)
         .header("User-Agent", "TDC-Worker-AutoUpdater")

@@ -6,9 +6,14 @@ echo Twitch Drops Cluster - Worker Node
 
 :worker_loop
 rem 1. Auto-update repository via git fetch & reset
+set "BRANCH=main"
 if exist ".git" (
-    git fetch origin RUSTerization --quiet 2>nul
-    git reset --hard origin/RUSTerization --quiet 2>nul
+    for /f "delims=" %%b in ('git rev-parse --abbrev-ref HEAD 2^>nul') do set "BRANCH=%%b"
+)
+if "%BRANCH%"=="HEAD" set "BRANCH=main"
+if exist ".git" (
+    git fetch origin %BRANCH% --quiet 2>nul
+    git reset --hard origin/%BRANCH% --quiet 2>nul
 )
 
 if not exist "tdc-worker.exe" (
