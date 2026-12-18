@@ -583,21 +583,26 @@ pub async fn run_account_worker(
                 .iter()
                 .any(|id| !completed_campaign_ids.contains(id));
 
-            if camp_info.is_completed && has_unseen_channel_camp && new_camp_wait_ticks < 5 {
+            if camp_info.is_completed && has_unseen_channel_camp {
                 new_camp_wait_ticks += 1;
                 camp_name = format!("{} Drop", target_game);
                 drop_title = "Starting new campaign...".to_string();
                 is_done = false;
-                info!(
-                    "[{}] Waiting for new campaign progress to appear in Twitch inventory ({}/5) | HLS segs: {} | Spades: {}",
-                    acc_tag, new_camp_wait_ticks, total_hls_segments, total_spades
-                );
-            } else {
-                if camp_info.is_completed && has_unseen_channel_camp {
-                    for cid in &active_channel_campaign_ids {
-                        completed_campaign_ids.insert(cid.clone());
-                    }
+                if new_camp_wait_ticks <= 10 {
+                    info!(
+                        "[{}] Waiting for new campaign progress to appear in Twitch inventory ({}/10) | HLS segs: {} | Spades: {}",
+                        acc_tag, new_camp_wait_ticks, total_hls_segments, total_spades
+                    );
+                } else {
+                    warn!(
+                        "[{}] New campaign did not appear in inventory after 10 ticks on {}. Rotating streamer without marking campaign completed...",
+                        acc_tag, streamer.login
+                    );
+                    streamer_blacklist.insert(streamer.login.to_lowercase(), std::time::Instant::now());
+                    current_streamer = None;
+                    new_camp_wait_ticks = 0;
                 }
+            } else {
                 if !camp_info.is_completed {
                     new_camp_wait_ticks = 0;
                 }
@@ -632,33 +637,34 @@ pub async fn run_account_worker(
         } else {
             match gql.fetch_current_session(&account.auth_token, &streamer.login).await {
                 Ok(Some(session)) => {
-                    cur_drop_watched = session.current_minutes_watched;
-                    cur_drop_required = session.required_minutes_watched;
-                    cur_camp_watched = cur_drop_watched;
-                    cur_camp_total = cur_drop_required;
+                    let sess_game = session.game_name.as_deref().unwrap_or("").trim().to_lowercase();
+                    let tgt_game = target_game.trim().to_lowercase();
+                    let game_matches = sess_game.is_empty() || sess_game.contains(&tgt_game) || tgt_game.contains(&sess_game);
 
-                    if cur_drop_required > 0 {
-                        camp_pct = (cur_drop_watched as f32 / cur_drop_required as f32) * 100.0;
-                    }
+                    if game_matches {
+                        cur_drop_watched = session.current_minutes_watched;
+                        cur_drop_required = session.required_minutes_watched;
+                        cur_camp_watched = cur_drop_watched;
+                        cur_camp_total = cur_drop_required;
 
-                    drop_title = format!("{} Drop", session.game_name.as_deref().unwrap_or(&target_game));
-                    camp_name = drop_title.clone();
-                    is_done = cur_drop_watched >= cur_drop_required && cur_drop_required > 0;
-
-                    info!(
-                        "[{}] Progress: {} | {}/{} mins ({:.1}%) | HLS segs: {} | Spades: {}",
-                        acc_tag, drop_title, cur_drop_watched, cur_drop_required, camp_pct, total_hls_segments, total_spades
-                    );
-
-                    if is_done {
-                        for cid in &active_channel_campaign_ids {
-                            completed_campaign_ids.insert(cid.clone());
+                        if cur_drop_required > 0 {
+                            camp_pct = (cur_drop_watched as f32 / cur_drop_required as f32) * 100.0;
                         }
+
+                        drop_title = format!("{} Drop", session.game_name.as_deref().unwrap_or(&target_game));
+                        camp_name = drop_title.clone();
+                        // Never mark an entire campaign completed from single-drop current_session fallback
+                        is_done = false;
+
                         info!(
-                            "[{}] Drop '{}' reached 100% ({} mins)! Leaving UNCLAIMED for buyer.",
-                            acc_tag, drop_title, cur_drop_watched
+                            "[{}] Progress: {} | {}/{} mins ({:.1}%) | HLS segs: {} | Spades: {}",
+                            acc_tag, drop_title, cur_drop_watched, cur_drop_required, camp_pct, total_hls_segments, total_spades
                         );
-                        current_streamer = None;
+                    } else {
+                        debug!(
+                            "[{}] Ignoring unrelated current_session game '{}' (target: '{}')",
+                            acc_tag, sess_game, target_game
+                        );
                     }
                 }
                 Ok(None) => {

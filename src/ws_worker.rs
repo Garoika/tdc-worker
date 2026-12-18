@@ -455,6 +455,19 @@ async fn connect_and_serve(
                                 crate::state_writer::remove_job(&job_id);
                                 old.cancel_token.cancel();
                             }
+                            if !account.id.is_empty() {
+                                let dup_jids: Vec<String> = lock
+                                    .iter()
+                                    .filter(|(_, j)| j.account_id == account.id)
+                                    .map(|(k, _)| k.clone())
+                                    .collect();
+                                for dup_jid in dup_jids {
+                                    if let Some(old) = lock.remove(&dup_jid) {
+                                        crate::state_writer::remove_job(&dup_jid);
+                                        old.cancel_token.cancel();
+                                    }
+                                }
+                            }
                         }
 
                         let child_token = CancellationToken::new();
