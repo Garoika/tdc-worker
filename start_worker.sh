@@ -9,15 +9,6 @@ if [ "$1" == "--monitor" ] || [ "$1" == "-m" ] || [ "$1" == "--tui" ]; then
 fi
 
 while true; do
-    if [ -d ".git" ]; then
-        BRANCH=$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "main")
-        if [ -z "$BRANCH" ] || [ "$BRANCH" = "HEAD" ]; then
-            BRANCH="main"
-        fi
-        git fetch origin "$BRANCH" --quiet 2>/dev/null || true
-        git reset --hard "origin/$BRANCH" --quiet 2>/dev/null || true
-    fi
-
     if [ -f "tdc-worker" ]; then
         chmod +x tdc-worker
         ./tdc-worker "$@" || true
