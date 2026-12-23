@@ -16,6 +16,12 @@ async fn interruptible_sleep(cancel_token: &CancellationToken, secs: u64) -> boo
     }
 }
 
+fn is_matching_game(current_game: Option<&str>, target_game: &str) -> bool {
+    let cur = current_game.unwrap_or("").trim().to_lowercase();
+    let tgt = target_game.trim().to_lowercase();
+    !cur.is_empty() && !tgt.is_empty() && (cur.contains(&tgt) || tgt.contains(&cur))
+}
+
 fn telemetry_from_campaign(
     camp_info: &CampaignProgressInfo,
     active_streamer: Option<String>,
@@ -233,6 +239,16 @@ pub async fn run_account_worker(
                         continue;
                     }
                     if let Ok(Some(channel)) = gql.fetch_streamer_by_login(&account.auth_token, p_login).await {
+                        if !is_matching_game(channel.game_name.as_deref(), &target_game) {
+                            debug!(
+                                "[{}] Skipping priority streamer {}: currently in '{}' (target: '{}')",
+                                acc_tag,
+                                channel.login,
+                                channel.game_name.as_deref().unwrap_or("none"),
+                                target_game
+                            );
+                            continue;
+                        }
                         let camp_ids = gql.fetch_channel_drop_campaigns(&account.auth_token, &channel.id, &target_game).await;
                         if !camp_ids.is_empty() {
                             let uncompleted: Vec<String> = camp_ids
@@ -680,12 +696,13 @@ pub async fn run_account_worker(
         if current_streamer.is_some() {
             match gql.fetch_streamer_by_login(&account.auth_token, &streamer.login).await {
                 Ok(Some(live_info)) => {
-                    let cur_game = live_info.game_name.unwrap_or_default().to_lowercase();
-                    let tgt_game = target_game.trim().to_lowercase();
-                    if !cur_game.contains(&tgt_game) && !tgt_game.contains(&cur_game) {
+                    if !is_matching_game(live_info.game_name.as_deref(), &target_game) {
                         warn!(
                             "[{}] Streamer '{}' switched game to '{}' (target: '{}'). Leaving channel...",
-                            acc_tag, streamer.login, cur_game, target_game
+                            acc_tag,
+                            streamer.login,
+                            live_info.game_name.as_deref().unwrap_or("none"),
+                            target_game
                         );
                         current_streamer = None;
                     }
