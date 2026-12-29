@@ -18,6 +18,7 @@ urlencoding = "2.1"
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 futures-util = { version = "0.3.34", features = ["sink"] }
 libc = "0.2"
+chrono = { version = "0.4.39", default-features = false }
 
 [profile.release]
 opt-level = 3

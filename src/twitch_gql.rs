@@ -1,4 +1,5 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use chrono::{DateTime, FixedOffset};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{RwLock, Semaphore};
@@ -10,16 +11,147 @@ use crate::models::{CampaignProgressInfo, DropCurrentSession, PlaybackToken, Str
 pub const TWITCH_CLIENT_ID: &str = "kimne78kx3ncx6brgo4mv6wki5h1ko";
 pub const GQL_URL: &str = "https://gql.twitch.tv/gql";
 
-#[derive(Clone, Debug)]
-struct CachedChannelCampaign {
+#[derive(Clone, Debug, PartialEq)]
+struct Reward {
     id: String,
+    name: String,
+}
+
+impl Reward {
+    fn parse(value: &Value) -> Option<Self> {
+        let id = value["id"].as_str().unwrap_or_default().trim();
+        let name = value["name"].as_str().unwrap_or_default().trim();
+        if id.is_empty() && name.is_empty() {
+            return None;
+        }
+        Some(Self { id: id.into(), name: name.into() })
+    }
+}
+
+fn timestamp(value: &Value) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(value.as_str()?).ok()
+}
+
+#[derive(Clone, Debug)]
+pub struct ChannelDropCampaign {
+    pub id: String,
     game_names: Vec<String>,
+    start_at: Option<DateTime<FixedOffset>>,
+    watch_rewards: Vec<Reward>,
+    pub mixed_watch_minutes: u64,
+}
+
+impl ChannelDropCampaign {
+    fn parse(c: &Value) -> Option<Self> {
+        let id = c["id"].as_str()?.trim();
+        let groups = c["rewardGroups"].as_array()?;
+        if id.is_empty() {
+            return None;
+        }
+        let mut game_names = Vec::new();
+        let mut add_game = |value: &Value| {
+            let name = value.as_str().unwrap_or_default().trim().to_lowercase();
+            if !name.is_empty() && !game_names.contains(&name) {
+                game_names.push(name);
+            }
+        };
+        add_game(&c["game"]["name"]);
+        let mut watch_rewards = Vec::new();
+        let mut has_sub = false;
+        let mut minutes = None;
+        for group in groups {
+            let criteria = &group["progressCriteria"];
+            let kind = criteria["requirementType"].as_str().unwrap_or_default();
+            has_sub |= kind.eq_ignore_ascii_case("SUB");
+            if !kind.eq_ignore_ascii_case("WATCH") {
+                continue;
+            }
+            let required = criteria["requirements"]["minutesWatched"].as_u64().unwrap_or(0);
+            minutes = Some(required.max(minutes.unwrap_or(0)));
+            for cat in criteria["categories"].as_array().into_iter().flatten() {
+                add_game(&cat["displayName"]);
+            }
+            for reward in group["rewards"].as_array().into_iter().flatten().filter_map(Reward::parse) {
+                if !watch_rewards.contains(&reward) {
+                    watch_rewards.push(reward);
+                }
+            }
+        }
+        let minutes = minutes?;
+        Some(Self {
+            id: id.into(),
+            game_names,
+            start_at: timestamp(&c["startAt"]),
+            watch_rewards,
+            mixed_watch_minutes: if has_sub { minutes } else { 0 },
+        })
+    }
+}
+
+struct EarnedGameEventDrop {
+    reward: Reward,
+    last_awarded_at: Option<DateTime<FixedOffset>>,
+}
+
+#[derive(Default)]
+pub struct Inventory {
+    pub progress: Option<CampaignProgressInfo>,
+    game_event_drops: Vec<EarnedGameEventDrop>,
+}
+
+impl Inventory {
+    fn parse(json: &Value, game: &str, channel: Option<&str>) -> Self {
+        // Event rewards can exist even when there is no time-based campaign.
+        let events = &json["data"]["currentUser"]["inventory"]["gameEventDrops"];
+        let game_event_drops = events.as_array().into_iter().flatten().filter_map(|event| {
+            Some(EarnedGameEventDrop {
+                reward: Reward::parse(event)?,
+                last_awarded_at: timestamp(&event["lastAwardedAt"]),
+            })
+        }).collect();
+        Self {
+            progress: TwitchGqlClient::parse_inventory_campaign_info(json, game, channel),
+            game_event_drops,
+        }
+    }
+
+    fn completed_by_events(&self, campaign: &ChannelDropCampaign) -> bool {
+        !campaign.watch_rewards.is_empty() && campaign.watch_rewards.iter().all(|reward| {
+            self.game_event_drops.iter().any(|event| {
+                (!reward.id.is_empty() && reward.id == event.reward.id)
+                    || (!reward.name.is_empty()
+                        && reward.name.eq_ignore_ascii_case(&event.reward.name)
+                        && matches!((campaign.start_at, event.last_awarded_at),
+                            (Some(start), Some(awarded)) if awarded >= start))
+            })
+        })
+    }
+
+    pub fn update_pending(&self, campaigns: &mut Vec<ChannelDropCampaign>, completed: &mut HashSet<String>) {
+        if let Some(info) = &self.progress {
+            completed.extend(info.completed_campaign_ids.iter().cloned());
+        }
+        self.retain_pending(campaigns, completed);
+    }
+
+    pub fn retain_pending(&self, campaigns: &mut Vec<ChannelDropCampaign>, completed: &mut HashSet<String>) {
+        campaigns.retain(|campaign| {
+            if completed.contains(&campaign.id) {
+                return false;
+            }
+            if self.completed_by_events(campaign) {
+                completed.insert(campaign.id.clone());
+                return false;
+            }
+            true
+        });
+    }
 }
 
 #[derive(Clone)]
 pub struct TwitchGqlClient {
     http: reqwest::Client,
-    drops_cache: Arc<RwLock<HashMap<String, (Instant, Vec<CachedChannelCampaign>)>>>,
+    drops_cache: Arc<RwLock<HashMap<String, (Instant, Vec<ChannelDropCampaign>)>>>,
     streamer_cache: Arc<RwLock<HashMap<String, (Instant, Option<StreamerChannel>)>>>,
     auth_semaphore: Arc<Semaphore>,
 }
@@ -347,11 +479,12 @@ impl TwitchGqlClient {
         auth_token: &str,
         target_game: &str,
         active_channel: Option<&str>,
-    ) -> Result<Option<CampaignProgressInfo>> {
+    ) -> Result<Inventory> {
         let body = json!({
             "query": r#"query InventoryQuery {
               currentUser {
                 inventory {
+                  gameEventDrops { id name lastAwardedAt }
                   dropCampaignsInProgress {
                     id
                     name
@@ -395,7 +528,7 @@ impl TwitchGqlClient {
             .context("Error requesting InventoryQuery")?;
 
         let json_val: Value = resp.json().await.context("Invalid InventoryQuery response")?;
-        Ok(Self::parse_inventory_campaign_info(&json_val, target_game, active_channel))
+        Ok(Inventory::parse(&json_val, target_game, active_channel))
     }
 
     fn collect_earned_drops(drops: &[&Value], campaign_name: &str) -> Vec<crate::models::ClaimedDropItem> {
@@ -627,7 +760,7 @@ impl TwitchGqlClient {
         }
     }
 
-    pub async fn fetch_channel_drop_campaigns(&self, auth_token: &str, channel_id: &str, target_game: &str) -> Vec<String> {
+    pub async fn fetch_channel_drop_campaigns(&self, auth_token: &str, channel_id: &str, target_game: &str) -> Vec<ChannelDropCampaign> {
         let target_lower = target_game.trim().to_lowercase();
         let match_games = |game_names: &[String]| -> bool {
             game_names.iter().any(|gn| !gn.is_empty() && (gn.contains(&target_lower) || target_lower.contains(gn)))
@@ -641,7 +774,7 @@ impl TwitchGqlClient {
                     return cached_campaigns
                         .iter()
                         .filter(|c| match_games(&c.game_names))
-                        .map(|c| c.id.clone())
+                        .cloned()
                         .collect();
                 }
             }
@@ -660,7 +793,7 @@ impl TwitchGqlClient {
             }
         });
 
-        let mut channel_campaigns: Vec<CachedChannelCampaign> = Vec::new();
+        let mut channel_campaigns: Vec<ChannelDropCampaign> = Vec::new();
         let mut parsed_ok = false;
 
         if let Ok(resp) = self.http.post(GQL_URL)
@@ -672,40 +805,7 @@ impl TwitchGqlClient {
             if let Ok(json_val) = resp.json::<Value>().await {
                 if let Some(campaigns) = json_val.pointer("/data/channelDropCampaigns").and_then(|v| v.as_array()) {
                     parsed_ok = true;
-                    for c in campaigns {
-                        let cid = c.get("id").and_then(|v| v.as_str()).unwrap_or_default().trim().to_string();
-                        if cid.is_empty() {
-                            continue;
-                        }
-                        let mut game_names: Vec<String> = Vec::new();
-                        let top_game = c.pointer("/game/name").and_then(|v| v.as_str()).unwrap_or_default().trim().to_lowercase();
-
-                        let mut has_watch_criteria = false;
-                        if let Some(reward_groups) = c.get("rewardGroups").and_then(|v| v.as_array()) {
-                            for rg in reward_groups {
-                                let req_type = rg.pointer("/progressCriteria/requirementType").and_then(|v| v.as_str()).unwrap_or_default();
-                                if !req_type.eq_ignore_ascii_case("WATCH") {
-                                    continue;
-                                }
-                                has_watch_criteria = true;
-                                if let Some(cats) = rg.pointer("/progressCriteria/categories").and_then(|v| v.as_array()) {
-                                    for cat in cats {
-                                        let cat_name = cat.get("displayName").and_then(|v| v.as_str()).unwrap_or_default().trim().to_lowercase();
-                                        if !cat_name.is_empty() && !game_names.contains(&cat_name) {
-                                            game_names.push(cat_name);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        if has_watch_criteria {
-                            if !top_game.is_empty() && !game_names.contains(&top_game) {
-                                game_names.push(top_game);
-                            }
-                            channel_campaigns.push(CachedChannelCampaign { id: cid, game_names });
-                        }
-                    }
+                    channel_campaigns.extend(campaigns.iter().filter_map(ChannelDropCampaign::parse));
                 }
             }
         }
@@ -718,7 +818,6 @@ impl TwitchGqlClient {
         channel_campaigns
             .into_iter()
             .filter(|c| match_games(&c.game_names))
-            .map(|c| c.id)
             .collect()
     }
 
@@ -821,6 +920,84 @@ mod tests {
             },
             "timeBasedDrops": time_based_drops
         })
+    }
+
+    fn mixed_campaign() -> Value {
+        json!({
+            "id": "mixed",
+            "startAt": "2026-12-27T15:00:00Z",
+            "rewardGroups": [
+                {"progressCriteria": {"requirementType": "SUB"}, "rewards": [{"id": "sub"}]},
+                {"progressCriteria": {
+                    "requirementType": "WATCH",
+                    "requirements": {"minutesWatched": 15},
+                    "categories": [{"displayName": "Escape from Tarkov"}]
+                }, "rewards": [{"id": "r1", "name": "Quest Drops"}]}
+            ]
+        })
+    }
+
+    fn inventory(events: Value) -> Inventory {
+        Inventory::parse(&json!({"data": {"currentUser": {"inventory": {
+            "gameEventDrops": events
+        }}}}), "Escape from Tarkov", None)
+    }
+
+    #[test]
+    fn event_only_progress_is_account_local() {
+        let campaign = ChannelDropCampaign::parse(&mixed_campaign()).unwrap();
+        assert_eq!(campaign.game_names, ["escape from tarkov"]);
+        assert_eq!(campaign.mixed_watch_minutes, 15);
+        assert_eq!(campaign.watch_rewards.len(), 1);
+        let mut pending = vec![campaign.clone()];
+        let mut completed = HashSet::new();
+        inventory(json!([{"id": "sub"}])).update_pending(&mut pending, &mut completed);
+        assert_eq!(pending.len(), 1);
+        let earned = inventory(json!([{"id": "r1", "game": null}]));
+        assert!(earned.progress.is_none());
+        earned.update_pending(&mut pending, &mut completed);
+        assert!(pending.is_empty());
+        assert!(completed.contains("mixed"));
+        assert!(!inventory(Value::Null).completed_by_events(&campaign));
+        assert!(!Inventory::parse(&json!({}), "Rust", None).completed_by_events(&campaign));
+    }
+
+    #[test]
+    fn reward_name_requires_valid_campaign_window() {
+        let mut campaign = ChannelDropCampaign::parse(&mixed_campaign()).unwrap();
+        let matches = |campaign: &ChannelDropCampaign, at: &str| {
+            inventory(json!([{"id": "other", "name": " quest DROPS ", "lastAwardedAt": at}]))
+                .completed_by_events(campaign)
+        };
+        assert!(matches(&campaign, "2026-12-27T15:15:55.205Z"));
+        assert!(matches(&campaign, "2026-12-27T18:00:00+03:00"));
+        assert!(!matches(&campaign, "2026-12-27T17:59:59+03:00"));
+        assert!(!matches(&campaign, "invalid"));
+        campaign.start_at = None;
+        assert!(!matches(&campaign, "2026-12-27T15:15:55Z"));
+        assert!(inventory(json!([{"id": "r1"}])).completed_by_events(&campaign));
+    }
+
+    #[test]
+    fn all_watch_rewards_required_alongside_regular_progress() {
+        let mut channel = mixed_campaign();
+        channel["rewardGroups"][1]["rewards"] = json!([{"id":"r1"}, {"id":"r2"}, {"id":"r2"}, {}]);
+        let mut campaign = ChannelDropCampaign::parse(&channel).unwrap();
+        assert_eq!(campaign.watch_rewards.len(), 2);
+        assert!(!inventory(json!([{"id":"r1"}])).completed_by_events(&campaign));
+        let payload = json!({"data":{"currentUser":{"inventory":{
+            "gameEventDrops": [{"id":"r1"}, {"id":"r2"}],
+            "dropCampaignsInProgress": [make_campaign("Day 2", "ACTIVE", vec![(60, 60, false)])]
+        }}}});
+        let inv = Inventory::parse(&payload, "Escape from Tarkov", None);
+        let mut completed = HashSet::new();
+        inv.update_pending(&mut vec![campaign.clone()], &mut completed);
+        assert!(completed.contains("camp_Day 2"));
+        assert!(completed.contains("mixed"));
+        campaign.watch_rewards.clear();
+        assert!(!inv.completed_by_events(&campaign));
+        channel["rewardGroups"][1]["progressCriteria"]["requirementType"] = json!("SUB");
+        assert!(ChannelDropCampaign::parse(&channel).is_none());
     }
 
     #[test]

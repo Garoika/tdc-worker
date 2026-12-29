@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn, error, debug};
 
 use crate::models::{AccountCredentials, AccountRuntimeStatus, CampaignProgressInfo, StreamerChannel, IpcEvent, TelemetryPayload};
-use crate::twitch_gql::TwitchGqlClient;
+use crate::twitch_gql::{ChannelDropCampaign, TwitchGqlClient};
 use crate::hls_watcher::HlsWatcher;
 use crate::spade::SpadeClient;
 
@@ -151,8 +151,8 @@ pub async fn run_account_worker(
     let mut current_streamer: Option<StreamerChannel> = None;
     let mut streamer_blacklist: HashMap<String, std::time::Instant> = HashMap::new();
     let mut completed_campaign_ids: HashSet<String> = HashSet::new();
-    let mut active_channel_campaign_ids: HashSet<String> = HashSet::new();
-    let mut new_camp_wait_ticks: u8 = 0;
+    let mut active_campaigns: Vec<ChannelDropCampaign> = Vec::new();
+    let mut new_camp_wait_ticks: u64 = 0;
     let mut completed_sent = false;
     let mut last_telemetry: Option<TelemetryPayload> = None;
 
@@ -216,19 +216,19 @@ pub async fn run_account_worker(
             let mut inv_has_uncompleted = false;
             let mut inv_all_done = false;
 
-            if let Ok(Some(camp_info)) = gql.fetch_inventory_campaign_progress(&account.auth_token, &target_game, None).await {
-                for cid in &camp_info.completed_campaign_ids {
-                    completed_campaign_ids.insert(cid.clone());
-                }
+            let inventory = gql.fetch_inventory_campaign_progress(&account.auth_token, &target_game, None)
+                .await.unwrap_or_default();
+            if let Some(camp_info) = &inventory.progress {
+                completed_campaign_ids.extend(camp_info.completed_campaign_ids.iter().cloned());
                 inv_has_uncompleted = !camp_info.is_completed;
                 inv_all_done = camp_info.is_completed;
                 if camp_info.is_completed || last_telemetry.is_none() {
-                    last_telemetry = Some(telemetry_from_campaign(&camp_info, None, false));
+                    last_telemetry = Some(telemetry_from_campaign(camp_info, None, false));
                 }
             }
 
             let mut chosen: Option<StreamerChannel> = None;
-            let mut chosen_uncompleted_ids: Vec<String> = Vec::new();
+            let mut chosen_campaigns = Vec::new();
             let mut found_live_streamer_with_only_completed = false;
 
             if !priority_streamers.is_empty() {
@@ -249,16 +249,13 @@ pub async fn run_account_worker(
                             );
                             continue;
                         }
-                        let camp_ids = gql.fetch_channel_drop_campaigns(&account.auth_token, &channel.id, &target_game).await;
-                        if !camp_ids.is_empty() {
-                            let uncompleted: Vec<String> = camp_ids
-                                .into_iter()
-                                .filter(|id| !completed_campaign_ids.contains(id))
-                                .collect();
-                            if !uncompleted.is_empty() {
+                        let mut campaigns = gql.fetch_channel_drop_campaigns(&account.auth_token, &channel.id, &target_game).await;
+                        if !campaigns.is_empty() {
+                            inventory.retain_pending(&mut campaigns, &mut completed_campaign_ids);
+                            if !campaigns.is_empty() {
                                 info!("[{}] Selected priority drops streamer: {} (Channel ID: {})", acc_tag, channel.login, channel.id);
                                 chosen = Some(channel);
-                                chosen_uncompleted_ids = uncompleted;
+                                chosen_campaigns = campaigns;
                                 break;
                             } else {
                                 found_live_streamer_with_only_completed = true;
@@ -278,15 +275,12 @@ pub async fn run_account_worker(
                             if streamer_blacklist.contains_key(&s_lower) {
                                 continue;
                             }
-                            let camp_ids = gql.fetch_channel_drop_campaigns(&account.auth_token, &s.id, &target_game).await;
-                            if !camp_ids.is_empty() {
-                                let uncompleted: Vec<String> = camp_ids
-                                    .into_iter()
-                                    .filter(|id| !completed_campaign_ids.contains(id))
-                                    .collect();
-                                if !uncompleted.is_empty() {
+                            let mut campaigns = gql.fetch_channel_drop_campaigns(&account.auth_token, &s.id, &target_game).await;
+                            if !campaigns.is_empty() {
+                                inventory.retain_pending(&mut campaigns, &mut completed_campaign_ids);
+                                if !campaigns.is_empty() {
                                     chosen = Some(s.clone());
-                                    chosen_uncompleted_ids = uncompleted;
+                                    chosen_campaigns = campaigns;
                                     break;
                                 } else {
                                     found_live_streamer_with_only_completed = true;
@@ -374,12 +368,8 @@ pub async fn run_account_worker(
                             info!("[{}] HLS media playlist resolved for {}", acc_tag, chosen.login);
                             let chosen_channel = chosen.login.clone();
                             current_streamer = Some(chosen);
-                            active_channel_campaign_ids = chosen_uncompleted_ids.into_iter().collect();
+                            active_campaigns = chosen_campaigns;
                             new_camp_wait_ticks = 0;
-
-                            let has_unseen_channel_camp = active_channel_campaign_ids
-                                .iter()
-                                .any(|id| !completed_campaign_ids.contains(id));
 
                             let mut init_camp_name = format!("{} Drop", target_game);
                             let mut init_drop_name = "Connecting...".to_string();
@@ -390,21 +380,21 @@ pub async fn run_account_worker(
                             let mut init_pct = 0.0;
                             let mut init_drop_idx = 1;
                             let mut init_drop_tot = 1;
-                            let mut init_completed = false;
                             let mut init_claimed_drops = None;
 
-                            if let Ok(Some(camp_info)) = gql.fetch_inventory_campaign_progress(&account.auth_token, &target_game, Some(chosen_channel.as_str())).await {
-                                for cid in &camp_info.completed_campaign_ids {
-                                    completed_campaign_ids.insert(cid.clone());
-                                }
+                            let inventory = gql.fetch_inventory_campaign_progress(
+                                &account.auth_token, &target_game, Some(&chosen_channel),
+                            ).await.unwrap_or_default();
+                            inventory.update_pending(&mut active_campaigns, &mut completed_campaign_ids);
+                            if active_campaigns.is_empty() {
+                                current_streamer = None;
+                                continue;
+                            }
+                            if let Some(camp_info) = inventory.progress {
                                 if !camp_info.earned_drops.is_empty() {
                                     init_claimed_drops = Some(camp_info.earned_drops.clone());
                                 }
-                                let still_unseen_new_camp = active_channel_campaign_ids
-                                    .iter()
-                                    .any(|id| !completed_campaign_ids.contains(id));
-
-                                if camp_info.is_completed && still_unseen_new_camp {
+                                if camp_info.is_completed {
                                     init_drop_name = "Starting new campaign...".to_string();
                                     info!("[{}] Joined {} for new campaign (waiting for initial Twitch progress).", acc_tag, chosen_channel);
                                 } else {
@@ -417,26 +407,9 @@ pub async fn run_account_worker(
                                     init_pct = camp_info.campaign_percentage as f32;
                                     init_drop_idx = camp_info.drop_index;
                                     init_drop_tot = camp_info.drop_total;
-                                    init_completed = camp_info.is_completed;
                                     info!(
                                         "[{}] Initial Progress: {} (Drop {}/{}) | {}/{} mins (Campaign: {}/{} mins, {:.1}%)",
                                         acc_tag, init_drop_name, init_drop_idx, init_drop_tot, init_drop_watched, init_drop_required, init_camp_watched, init_camp_total, init_pct
-                                    );
-                                }
-                            } else if !has_unseen_channel_camp {
-                                if let Ok(Some(session)) = gql.fetch_current_session(&account.auth_token, &chosen_channel).await {
-                                    init_drop_watched = session.current_minutes_watched;
-                                    init_drop_required = session.required_minutes_watched;
-                                    init_camp_watched = init_drop_watched;
-                                    init_camp_total = init_drop_required;
-                                    if init_drop_required > 0 {
-                                        init_pct = (init_drop_watched as f32 / init_drop_required as f32) * 100.0;
-                                    }
-                                    init_drop_name = format!("{} Drop", session.game_name.as_deref().unwrap_or(&target_game));
-                                    init_camp_name = init_drop_name.clone();
-                                    info!(
-                                        "[{}] Initial Session Progress: {} | {}/{} mins ({:.1}%)",
-                                        acc_tag, init_drop_name, init_drop_watched, init_drop_required, init_pct
                                     );
                                 }
                             }
@@ -474,7 +447,7 @@ pub async fn run_account_worker(
                                 drop_total: init_drop_tot,
                                 active_streamer: Some(chosen_channel),
                                 is_actively_watching: true,
-                                is_completed: init_completed,
+                                is_completed: false,
                                 claimed_drops: init_claimed_drops,
                             };
                             last_telemetry = Some(payload.clone());
@@ -521,10 +494,10 @@ pub async fn run_account_worker(
 
         let streamer = current_streamer.as_ref().unwrap().clone();
 
-        // Single watch cycle: 50 seconds
-        // Every 10 seconds: HLS segment poll
+        const POLLS_PER_TICK: u64 = 5;
+        const POLL_SECONDS: u64 = 10;
         let mut hls_err_count = 0;
-        for _ in 0..5 {
+        for _ in 0..POLLS_PER_TICK {
             if cancel_token.is_cancelled() {
                 break;
             }
@@ -546,7 +519,7 @@ pub async fn run_account_worker(
                 }
             }
 
-            if interruptible_sleep(&cancel_token, 10).await {
+            if interruptible_sleep(&cancel_token, POLL_SECONDS).await {
                 break;
             }
         }
@@ -587,31 +560,36 @@ pub async fn run_account_worker(
         let mut is_done = false;
         let mut cur_claimed_drops = None;
 
-        if let Ok(Some(camp_info)) = gql.fetch_inventory_campaign_progress(&account.auth_token, &target_game, current_streamer.as_ref().map(|s| s.login.as_str())).await {
-            for cid in &camp_info.completed_campaign_ids {
-                completed_campaign_ids.insert(cid.clone());
-            }
+        let inventory = gql.fetch_inventory_campaign_progress(
+            &account.auth_token, &target_game, Some(&streamer.login),
+        ).await.unwrap_or_default();
+        inventory.update_pending(&mut active_campaigns, &mut completed_campaign_ids);
+        if active_campaigns.is_empty() && !inventory.progress.as_ref().is_some_and(|p| p.is_completed) {
+            current_streamer = None;
+            last_telemetry = None;
+            continue;
+        }
+        if let Some(camp_info) = inventory.progress {
             if !camp_info.earned_drops.is_empty() {
                 cur_claimed_drops = Some(camp_info.earned_drops.clone());
             }
 
-            let has_unseen_channel_camp = active_channel_campaign_ids
-                .iter()
-                .any(|id| !completed_campaign_ids.contains(id));
-
-            if camp_info.is_completed && has_unseen_channel_camp {
+            if camp_info.is_completed && !active_campaigns.is_empty() {
+                // Mixed campaigns can award their first WATCH reward without reporting interim progress.
+                let minutes = active_campaigns.iter().map(|c| c.mixed_watch_minutes).max().unwrap_or(0);
+                let wait_ticks = minutes.saturating_mul(60).div_ceil(POLLS_PER_TICK * POLL_SECONDS).max(10);
                 new_camp_wait_ticks += 1;
                 camp_name = format!("{} Drop", target_game);
                 drop_title = "Starting new campaign...".to_string();
                 is_done = false;
-                if new_camp_wait_ticks <= 10 {
+                if new_camp_wait_ticks <= wait_ticks {
                     info!(
-                        "[{}] Waiting for new campaign progress to appear in Twitch inventory ({}/10) | HLS segs: {} | Spades: {}",
+                        "[{}] Waiting for new campaign progress to appear in Twitch inventory ({}/{wait_ticks}) | HLS segs: {} | Spades: {}",
                         acc_tag, new_camp_wait_ticks, total_hls_segments, total_spades
                     );
                 } else {
                     warn!(
-                        "[{}] New campaign did not appear in inventory after 10 ticks on {}. Rotating streamer without marking campaign completed...",
+                        "[{}] New campaign did not appear in inventory after {wait_ticks} ticks on {}. Rotating streamer without marking campaign completed...",
                         acc_tag, streamer.login
                     );
                     streamer_blacklist.insert(streamer.login.to_lowercase(), std::time::Instant::now());
