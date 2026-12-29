@@ -68,6 +68,7 @@ impl SpadeClient {
             req = req.header("Authorization", format!("OAuth {}", auth_token));
         }
 
+        tracing::trace!(target: "tdc_http", "spade");
         let resp = req.json(&body).send().await.context("Failed to send Spade GQL mutation")?;
         if !resp.status().is_success() {
             return Ok(false);

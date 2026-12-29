@@ -48,15 +48,6 @@ pub struct PlaybackToken {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DropCurrentSession {
-    pub drop_id: Option<String>,
-    pub current_minutes_watched: i32,
-    pub required_minutes_watched: i32,
-    pub channel_login: Option<String>,
-    pub game_name: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimedDropItem {
     pub drop_name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -81,8 +72,8 @@ pub struct CampaignProgressInfo {
     pub is_completed: bool,
     #[serde(default)]
     pub earned_drops: Vec<ClaimedDropItem>,
-    #[serde(default)]
-    pub completed_campaign_ids: Vec<String>,
+    #[serde(skip)]
+    pub allowed_channels: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -156,7 +147,16 @@ pub enum IpcEvent {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct CampaignMinutes {
+    pub id: String,
+    pub watched: i32,
+    pub total: i32,
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Default)]
 pub struct TelemetryPayload {
+    pub campaigns: Vec<CampaignMinutes>,
     pub campaign_name: String,
     pub current_drop: String,
     pub drop_name: String,

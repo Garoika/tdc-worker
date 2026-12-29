@@ -31,6 +31,7 @@ impl HlsWatcher {
             urlencoding::encode(token)
         );
 
+        tracing::trace!(target: "tdc_http", "master");
         let resp = self.http.get(&master_url)
             .send()
             .await
@@ -75,6 +76,7 @@ impl HlsWatcher {
             None => return Err(anyhow!("Media playlist URL not resolved yet")),
         };
 
+        tracing::trace!(target: "tdc_http", "playlist");
         let resp = self.http.get(&media_url)
             .send()
             .await
@@ -114,6 +116,7 @@ impl HlsWatcher {
             }
 
             // Send HEAD request (0 audio/video traffic, only headers)
+            tracing::trace!(target: "tdc_http", "segment");
             match self.http.head(&segment).send().await {
                 Ok(head_resp) if head_resp.status().is_success() => {
                     self.seen_segments.insert(segment);
