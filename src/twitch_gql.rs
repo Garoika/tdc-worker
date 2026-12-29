@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use chrono::{DateTime, FixedOffset};
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::{RwLock, Semaphore};
@@ -28,15 +27,10 @@ impl Reward {
     }
 }
 
-fn timestamp(value: &Value) -> Option<DateTime<FixedOffset>> {
-    DateTime::parse_from_rfc3339(value.as_str()?).ok()
-}
-
 #[derive(Clone, Debug)]
 pub struct ChannelDropCampaign {
     pub id: String,
     game_names: Vec<String>,
-    start_at: Option<DateTime<FixedOffset>>,
     watch_rewards: Vec<Reward>,
     pub mixed_watch_minutes: u64,
 }
@@ -81,7 +75,6 @@ impl ChannelDropCampaign {
         Some(Self {
             id: id.into(),
             game_names,
-            start_at: timestamp(&c["startAt"]),
             watch_rewards,
             mixed_watch_minutes: if has_sub { minutes } else { 0 },
         })
@@ -90,7 +83,6 @@ impl ChannelDropCampaign {
 
 struct EarnedGameEventDrop {
     reward: Reward,
-    last_awarded_at: Option<DateTime<FixedOffset>>,
 }
 
 #[derive(Default)]
@@ -106,7 +98,6 @@ impl Inventory {
         let game_event_drops = events.as_array().into_iter().flatten().filter_map(|event| {
             Some(EarnedGameEventDrop {
                 reward: Reward::parse(event)?,
-                last_awarded_at: timestamp(&event["lastAwardedAt"]),
             })
         }).collect();
         Self {
@@ -117,13 +108,7 @@ impl Inventory {
 
     fn completed_by_events(&self, campaign: &ChannelDropCampaign) -> bool {
         !campaign.watch_rewards.is_empty() && campaign.watch_rewards.iter().all(|reward| {
-            self.game_event_drops.iter().any(|event| {
-                (!reward.id.is_empty() && reward.id == event.reward.id)
-                    || (!reward.name.is_empty()
-                        && reward.name.eq_ignore_ascii_case(&event.reward.name)
-                        && matches!((campaign.start_at, event.last_awarded_at),
-                            (Some(start), Some(awarded)) if awarded >= start))
-            })
+            !reward.id.is_empty() && self.game_event_drops.iter().any(|event| reward.id == event.reward.id)
         })
     }
 
@@ -963,18 +948,12 @@ mod tests {
     }
 
     #[test]
-    fn reward_name_requires_valid_campaign_window() {
-        let mut campaign = ChannelDropCampaign::parse(&mixed_campaign()).unwrap();
-        let matches = |campaign: &ChannelDropCampaign, at: &str| {
-            inventory(json!([{"id": "other", "name": " quest DROPS ", "lastAwardedAt": at}]))
-                .completed_by_events(campaign)
-        };
-        assert!(matches(&campaign, "2026-12-27T15:15:55.205Z"));
-        assert!(matches(&campaign, "2026-12-27T18:00:00+03:00"));
-        assert!(!matches(&campaign, "2026-12-27T17:59:59+03:00"));
-        assert!(!matches(&campaign, "invalid"));
-        campaign.start_at = None;
-        assert!(!matches(&campaign, "2026-12-27T15:15:55Z"));
+    fn completed_by_events_matches_strictly_by_id() {
+        let campaign = ChannelDropCampaign::parse(&mixed_campaign()).unwrap();
+        // Same name/timestamp with a different ID must NOT falsely complete the campaign
+        // (e.g. duplicate Common/Rare/Legendary names across Tarkov campaigns).
+        assert!(!inventory(json!([{"id": "other", "name": "Quest Drops", "lastAwardedAt": "2026-12-27T15:15:55.205Z"}]))
+            .completed_by_events(&campaign));
         assert!(inventory(json!([{"id": "r1"}])).completed_by_events(&campaign));
     }
 
