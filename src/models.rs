@@ -246,7 +246,7 @@ pub enum ServerMessage {
     Unknown,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct SpawnAccountData {
     #[serde(default)]
     pub id: String,

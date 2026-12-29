@@ -37,9 +37,7 @@ impl HlsWatcher {
             .await
             .context("Failed to request usher master playlist")?;
 
-        if !resp.status().is_success() {
-            return Err(anyhow!("Usher returned status {}", resp.status()));
-        }
+        let resp = resp.error_for_status().context("Usher HTTP error")?;
 
         let body = resp.text().await.context("Failed to read master playlist body")?;
         let mut variants = Vec::new();
@@ -82,9 +80,7 @@ impl HlsWatcher {
             .await
             .context("Failed to fetch media playlist")?;
 
-        if !resp.status().is_success() {
-            return Err(anyhow!("Media playlist returned status {}", resp.status()));
-        }
+        let resp = resp.error_for_status().context("Media playlist HTTP error")?;
 
         let base_url = reqwest::Url::parse(&media_url).context("Failed to parse base media url")?;
         let body = resp.text().await.context("Failed to read media playlist")?;

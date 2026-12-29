@@ -14,7 +14,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{info, warn, error, debug};
 
 use crate::models::{
-    AccountCredentials, IpcEvent, ServerMessage, WorkerConfigFile,
+    AccountCredentials, IpcEvent, ServerMessage, SpawnAccountData, SpawnTargetData, WorkerConfigFile,
 };
 use crate::twitch_gql::TwitchGqlClient;
 use crate::spade::SpadeClient;
@@ -72,10 +72,35 @@ fn get_system_ram_mb() -> (f64, f64) {
     (0.0, 0.0)
 }
 
+#[derive(PartialEq)]
+struct JobConfig {
+    account: SpawnAccountData,
+    game: String,
+    priorities: Vec<String>,
+}
+
+impl JobConfig {
+    fn new(mut account: SpawnAccountData, target: SpawnTargetData) -> Self {
+        account.twitch_user_id = account.twitch_user_id.filter(|id| !id.is_empty());
+        let priorities = target.priority_streamers.into_iter()
+            .filter_map(|v| v.as_str().or_else(|| v.get("login")?.as_str())
+                .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        Self { account, game: target.game.trim().to_owned(), priorities }
+    }
+}
+
 struct ActiveJob {
-    account_id: String,
-    login: String,
+    config: JobConfig,
     cancel_token: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ActiveJob {
+    fn can_resume(&self, config: &JobConfig) -> bool {
+        !self.cancel_token.is_cancelled() && !self.task.is_finished() && self.config == *config
+    }
 }
 
 pub fn load_worker_config() -> WorkerConfigFile {
@@ -254,8 +279,8 @@ async fn connect_and_serve(
                 "name": format!("tdc-farm-{}", &jid[..8.min(jid.len())]),
                 "container_id": format!("proc_{}", &jid[..8.min(jid.len())]),
                 "job_id": jid,
-                "login": job.login,
-                "account_id": job.account_id,
+                "login": job.config.account.login,
+                "account_id": job.config.account.id,
                 "status": "running"
             })
         }).collect()
@@ -404,7 +429,7 @@ async fn connect_and_serve(
                 let server_msg: ServerMessage = match serde_json::from_str(&msg) {
                     Ok(m) => m,
                     Err(e) => {
-                        warn!("Failed to parse server message: {} | Error: {}", msg, e);
+                        warn!("Failed to parse server message at line {}, column {}", e.line(), e.column());
                         continue;
                     }
                 };
@@ -421,9 +446,18 @@ async fn connect_and_serve(
                     ServerMessage::HeartbeatAck => {
                         debug!("HEARTBEAT_ACK received");
                     }
-                    ServerMessage::SpawnContainer { job_id, account, target } => {
+                    ServerMessage::SpawnContainer { job_id, mut account, target } => {
+                        if account.login.is_empty() {
+                            account.login = format!("job_{}", &job_id[..8.min(job_id.len())]);
+                        }
+                        let config = JobConfig::new(account, target);
+                        let account = &config.account;
                         let (active_count, already_exists) = {
                             let lock = active_jobs.lock().await;
+                            if lock.get(&job_id).is_some_and(|job| job.can_resume(&config)) {
+                                debug!("Keeping running job {} after duplicate spawn", job_id);
+                                continue;
+                            }
                             (lock.len(), lock.contains_key(&job_id))
                         };
                         if !already_exists && active_count >= max_containers {
@@ -441,13 +475,8 @@ async fn connect_and_serve(
                         }
 
                         let cid = format!("proc_{}", &job_id[..8.min(job_id.len())]);
-                        let login = if !account.login.is_empty() {
-                            account.login.clone()
-                        } else {
-                            format!("job_{}", &job_id[..8.min(job_id.len())])
-                        };
-
-                        info!("[NativeWorker] Spawning account '{}' for job {} (Game: '{}')", login, &job_id[..8.min(job_id.len())], target.game);
+                        let login = account.login.clone();
+                        info!("[NativeWorker] Spawning account '{}' for job {} (Game: '{}')", login, &job_id[..8.min(job_id.len())], config.game);
 
                         {
                             let mut lock = active_jobs.lock().await;
@@ -458,7 +487,7 @@ async fn connect_and_serve(
                             if !account.id.is_empty() {
                                 let dup_jids: Vec<String> = lock
                                     .iter()
-                                    .filter(|(_, j)| j.account_id == account.id)
+                                    .filter(|(_, j)| j.config.account.id == account.id)
                                     .map(|(k, _)| k.clone())
                                     .collect();
                                 for dup_jid in dup_jids {
@@ -472,37 +501,23 @@ async fn connect_and_serve(
 
                         let child_token = CancellationToken::new();
 
-                        let priority_streamers: Vec<String> = target
-                            .priority_streamers
-                            .into_iter()
-                            .filter_map(|v| {
-                                if let Some(s) = v.as_str() {
-                                    Some(s.trim().to_lowercase().replace('@', ""))
-                                } else if let Some(obj) = v.as_object() {
-                                    obj.get("login").and_then(|l| l.as_str()).map(|s| s.trim().to_lowercase().replace('@', ""))
-                                } else {
-                                    None
-                                }
-                            })
-                            .filter(|s| !s.is_empty())
-                            .collect();
-
                         let credentials = AccountCredentials {
                             login: login.clone(),
                             password: None,
-                            auth_token: account.auth_token,
-                            user_id: account.twitch_user_id,
+                            auth_token: account.auth_token.clone(),
+                            user_id: account.twitch_user_id.clone(),
                         };
 
                         let jid_clone = job_id.clone();
                         let acc_id_clone = account.id.clone();
-                        let game_clone = target.game.clone();
+                        let game_clone = config.game.clone();
+                        let priority_streamers = config.priorities.clone();
                         let gql_clone = gql_client.clone();
                         let spade_clone = spade_client.clone();
                         let event_tx_clone = event_tx.clone();
                         let token_clone = child_token.clone();
 
-                        tokio::spawn(async move {
+                        let task = tokio::spawn(async move {
                             run_account_worker(
                                 jid_clone,
                                 acc_id_clone,
@@ -517,13 +532,13 @@ async fn connect_and_serve(
                             ).await;
                         });
 
-                        crate::state_writer::register_job(&job_id, &login, &target.game);
+                        crate::state_writer::register_job(&job_id, &login, &config.game);
 
                         {
                             let mut lock = active_jobs.lock().await;
                             lock.insert(job_id.clone(), ActiveJob {
-                                account_id: account.id,
-                                login,
+                                config,
+                                task,
                                 cancel_token: child_token,
                             });
                         }
@@ -555,7 +570,7 @@ async fn connect_and_serve(
                         if target_jid.is_none() && account_id.is_some() {
                             let acc_val = account_id.as_ref().unwrap();
                             for (jid, info) in lock.iter() {
-                                if &info.account_id == acc_val {
+                                if &info.config.account.id == acc_val {
                                     target_jid = Some(jid.clone());
                                     break;
                                 }
@@ -565,7 +580,7 @@ async fn connect_and_serve(
                         if target_jid.is_none() && login.is_some() {
                             let log_val = login.as_ref().unwrap().to_lowercase();
                             for (jid, info) in lock.iter() {
-                                if info.login.to_lowercase() == log_val {
+                                if info.config.account.login.to_lowercase() == log_val {
                                     target_jid = Some(jid.clone());
                                     break;
                                 }
@@ -576,7 +591,7 @@ async fn connect_and_serve(
                             if let Some(job) = lock.remove(&jid) {
                                 crate::state_writer::remove_job(&jid);
                                 job.cancel_token.cancel();
-                                info!("[NativeWorker] Stopped account '{}' (job {})", job.login, &jid[..8.min(jid.len())]);
+                                info!("[NativeWorker] Stopped account '{}' (job {})", job.config.account.login, &jid[..8.min(jid.len())]);
                                 let cid = format!("proc_{}", &jid[..8.min(jid.len())]);
                                 let stopped_evt = json!({
                                     "type": "CONTAINER_EVENT",
@@ -645,4 +660,51 @@ async fn connect_and_serve(
     crate::state_writer::update_connection_info(&cfg.master_url, false);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(priorities: serde_json::Value) -> JobConfig {
+        JobConfig::new(
+            serde_json::from_value(json!({"id":"1","login":"user","auth_token":"dummy"})).unwrap(),
+            serde_json::from_value(json!({"game":"Rust","priority_streamers":priorities})).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn only_reuse_live_jobs_with_the_same_effective_settings() {
+        let job = ActiveJob {
+            config: config(json!(["a","b"])),
+            cancel_token: CancellationToken::new(),
+            task: tokio::spawn(std::future::pending()),
+        };
+        let mut restored = config(json!([{"login":" @A "},"","B"]));
+        assert!(job.can_resume(&restored));
+        assert!(!job.can_resume(&config(json!(["b","a"]))));
+        restored.account.auth_token = "changed".into();
+        assert!(!job.can_resume(&restored));
+        restored = config(json!(["a","b"]));
+        restored.game = "Overwatch".into();
+        assert!(!job.can_resume(&restored));
+        restored = config(json!(["a","b"]));
+        restored.account.id = "2".into();
+        assert!(!job.can_resume(&restored));
+        job.cancel_token.cancel();
+        assert!(!job.can_resume(&job.config));
+        job.task.abort();
+    }
+
+    #[tokio::test]
+    async fn finished_task_can_be_restored() {
+        let mut job = ActiveJob {
+            config: config(json!([])),
+            cancel_token: CancellationToken::new(),
+            task: tokio::spawn(async {}),
+        };
+        (&mut job.task).await.unwrap();
+        assert!(job.task.is_finished());
+        assert!(!job.can_resume(&job.config));
+    }
 }

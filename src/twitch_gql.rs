@@ -273,7 +273,8 @@ impl TwitchGqlClient {
             .json(&body)
             .send()
             .await
-            .context("Error requesting PlaybackAccessToken")?;
+            .context("Error requesting PlaybackAccessToken")?
+            .error_for_status().context("PlaybackAccessToken HTTP error")?;
 
         let json_val: Value = resp.json().await.context("Invalid PlaybackAccessToken response")?;
         let token_obj = json_val.pointer("/data/streamPlaybackAccessToken")

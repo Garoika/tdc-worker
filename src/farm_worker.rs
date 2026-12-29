@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
@@ -17,6 +17,39 @@ async fn interruptible_sleep(cancel_token: &CancellationToken, secs: u64) -> boo
         _ = cancel_token.cancelled() => true,
         _ = tokio::time::sleep(Duration::from_secs(secs)) => false,
     }
+}
+
+const RETRY_DELAYS: [u64; 3] = [3, 10, 30];
+const CHANNEL_COOLDOWN: Duration = Duration::from_secs(120);
+
+async fn retry_delay(account: &str, channel: &str, err: &anyhow::Error, attempt: usize) -> bool {
+    let Some(&delay) = RETRY_DELAYS.get(attempt) else {
+        return false;
+    };
+    let Some(http) = err.downcast_ref::<reqwest::Error>() else {
+        return false;
+    };
+    if http
+        .status()
+        .is_some_and(|s| s.is_client_error() && !matches!(s.as_u16(), 408 | 429))
+    {
+        return false;
+    }
+    let reason = if let Some(status) = http.status() {
+        status.to_string()
+    } else if http.is_timeout() {
+        "timeout".into()
+    } else if http.is_connect() {
+        "connection failed".into()
+    } else {
+        "request failed".into()
+    };
+    warn!(
+        "[{}] {} on {} ({}), retrying in {}s",
+        account, err, channel, reason, delay
+    );
+    tokio::time::sleep(Duration::from_secs(delay)).await;
+    true
 }
 
 fn telemetry_from_campaign(
@@ -151,7 +184,7 @@ pub async fn run_account_worker(
     let mut total_spades: u32 = 0;
     let mut total_hls_segments: u32 = 0;
     let mut current_streamer: Option<StreamerChannel> = None;
-    let mut streamer_blacklist: HashMap<String, std::time::Instant> = HashMap::new();
+    let mut streamer_blacklist: HashMap<String, Instant> = HashMap::new();
     let mut completed_campaign_ids: HashSet<String> = HashSet::new();
     let mut completed_sent = false;
     let mut last_progress = None;
@@ -165,7 +198,7 @@ pub async fn run_account_worker(
     let cid = format!("proc_{}", &job_id[..8.min(job_id.len())]);
 
     while !cancel_token.is_cancelled() {
-        streamer_blacklist.retain(|_, added| added.elapsed() < Duration::from_secs(900));
+        streamer_blacklist.retain(|_, until| *until > Instant::now());
         let lookup = async {
             let inv = gql
                 .fetch_inventory_campaign_progress(&account.auth_token, &target_game)
@@ -204,20 +237,33 @@ pub async fn run_account_worker(
                 .is_some_and(|s| s.id == chosen.id && s.broadcast_id == chosen.broadcast_id)
             {
                 let connect = async {
-                    let pt = gql.fetch_playback_token(&account.auth_token, &chosen.login).await?;
-                    hls.resolve_media_playlist(&chosen.login, &pt.signature, &pt.value)
-                        .await
+                    let mut attempt = 0;
+                    loop {
+                        let result = match gql.fetch_playback_token(&account.auth_token, &chosen.login).await {
+                            Ok(pt) => {
+                                hls.resolve_media_playlist(&chosen.login, &pt.signature, &pt.value)
+                                    .await
+                            }
+                            Err(err) => Err(err),
+                        };
+                        match result {
+                            Err(ref err) if retry_delay(&acc_tag, &chosen.login, err, attempt).await => attempt += 1,
+                            _ => break result,
+                        }
+                    }
                 };
-                let result = tokio::select! {
-                    _ = cancel_token.cancelled() => break,
-                    r = connect => r,
+                let Some(result) = cancel_token.run_until_cancelled(connect).await else {
+                    break;
                 };
                 if let Err(err) = result {
-                    warn!("[{}] Cannot join {}: {}", acc_tag, chosen.login, err);
-                    streamer_blacklist.insert(chosen.login.clone(), std::time::Instant::now());
-                    if interruptible_sleep(&cancel_token, 2).await {
-                        break;
-                    }
+                    warn!(
+                        "[{}] Cannot join {}: {}. Skipping for {}s",
+                        acc_tag,
+                        chosen.login,
+                        err,
+                        CHANNEL_COOLDOWN.as_secs()
+                    );
+                    streamer_blacklist.insert(chosen.login.clone(), Instant::now() + CHANNEL_COOLDOWN);
                     continue;
                 }
                 info!("[{}] Joined {} for {}", acc_tag, chosen.login, campaign.id);
@@ -238,7 +284,7 @@ pub async fn run_account_worker(
             // Some mixed campaigns only report a reward once the watch threshold is reached.
             if stalled_ticks > (campaign.mixed_watch_minutes * 60).div_ceil(50).max(10) {
                 warn!("[{}] No progress on {}, rotating", acc_tag, chosen.login);
-                streamer_blacklist.insert(chosen.login.clone(), std::time::Instant::now());
+                streamer_blacklist.insert(chosen.login.clone(), Instant::now() + Duration::from_secs(900));
                 current_streamer = None;
                 continue;
             }
@@ -358,29 +404,32 @@ pub async fn run_account_worker(
         };
         const POLLS_PER_TICK: u64 = 5;
         const POLL_SECONDS: u64 = 10;
-        let mut hls_err_count = 0;
         for _ in 0..POLLS_PER_TICK {
-            if cancel_token.is_cancelled() {
-                break;
-            }
-
-            match hls.poll_and_head_segments().await {
-                Ok(count) => {
-                    total_hls_segments += count;
-                    hls_err_count = 0;
-                }
-                Err(err) => {
-                    debug!("[{}] HLS poll error: {}", acc_tag, err);
-                    hls_err_count += 1;
-                    if hls_err_count >= 3 {
-                        warn!(
-                            "[{}] Streamer '{}' HLS stream ended or unreachable. Rotating...",
-                            acc_tag, streamer.login
-                        );
-                        streamer_blacklist.insert(streamer.login.to_lowercase(), std::time::Instant::now());
-                        current_streamer = None;
-                        break;
+            let poll = async {
+                let mut attempt = 0;
+                loop {
+                    match hls.poll_and_head_segments().await {
+                        Err(err) if retry_delay(&acc_tag, &streamer.login, &err, attempt).await => attempt += 1,
+                        result => break result,
                     }
+                }
+            };
+            let Some(result) = cancel_token.run_until_cancelled(poll).await else {
+                break;
+            };
+            match result {
+                Ok(count) => total_hls_segments += count,
+                Err(err) => {
+                    warn!(
+                        "[{}] Cannot read {}: {}. Skipping for {}s",
+                        acc_tag,
+                        streamer.login,
+                        err,
+                        CHANNEL_COOLDOWN.as_secs()
+                    );
+                    streamer_blacklist.insert(streamer.login.clone(), Instant::now() + CHANNEL_COOLDOWN);
+                    current_streamer = None;
+                    break;
                 }
             }
 
