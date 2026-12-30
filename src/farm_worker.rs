@@ -12,6 +12,10 @@ use crate::models::{
 use crate::spade::SpadeClient;
 use crate::twitch_gql::TwitchGqlClient;
 
+#[path = "progress.rs"]
+pub(crate) mod progress;
+use progress::{Action, Watchdog};
+
 async fn interruptible_sleep(cancel_token: &CancellationToken, secs: u64) -> bool {
     tokio::select! {
         _ = cancel_token.cancelled() => true,
@@ -106,364 +110,435 @@ pub async fn run_account_worker(
         }
     }
 
-    info!("[{}] Authenticating account via Twitch GQL...", acc_tag);
+    let mut watchdog = Watchdog::default();
+    let mut spade = spade;
+    let mut completed_campaign_ids = HashSet::new();
+    'account: loop {
+        info!("[{}] Authenticating account via Twitch GQL...", acc_tag);
 
-    let mut had_auth_error = false;
-    let (user_id, login) = loop {
-        if cancel_token.is_cancelled() {
-            return;
-        }
-        match gql.validate_token(&account.auth_token).await {
-            Ok(res) => {
-                if had_auth_error {
+        let mut had_auth_error = false;
+        let (user_id, login) = loop {
+            if cancel_token.is_cancelled() {
+                return;
+            }
+            match gql.validate_token(&account.auth_token).await {
+                Ok(res) => {
+                    if had_auth_error {
+                        if let Some(tx) = &event_tx {
+                            let cid = format!("proc_{}", &job_id[..8.min(job_id.len())]);
+                            let _ = tx
+                                .send(IpcEvent::ContainerEvent {
+                                    job_id: job_id.clone(),
+                                    container_id: cid,
+                                    event: "spawned".to_string(),
+                                    status: "running".to_string(),
+                                    error: None,
+                                })
+                                .await;
+                        }
+                    }
+                    break res;
+                }
+                Err(err) => {
+                    if cancel_token.is_cancelled() {
+                        return;
+                    }
+                    had_auth_error = true;
+                    let err_text = format!("Token validation failed: {} (retrying in 30s)", err);
+                    error!("[{}] {}", acc_tag, err_text);
+                    if let Some(tx) = &status_tx {
+                        let _ = tx
+                            .send(AccountRuntimeStatus {
+                                login: acc_tag.clone(),
+                                state: "ERROR_RETRY".to_string(),
+                                current_game: target_game.clone(),
+                                current_channel: "-".to_string(),
+                                drop_name: "-".to_string(),
+                                progress_minutes: 0,
+                                required_minutes: 0,
+                                percent: 0.0,
+                                spade_count: 0,
+                                hls_segments_checked: 0,
+                            })
+                            .await;
+                    }
                     if let Some(tx) = &event_tx {
                         let cid = format!("proc_{}", &job_id[..8.min(job_id.len())]);
                         let _ = tx
                             .send(IpcEvent::ContainerEvent {
                                 job_id: job_id.clone(),
                                 container_id: cid,
-                                event: "spawned".to_string(),
+                                event: "error".to_string(),
                                 status: "running".to_string(),
-                                error: None,
+                                error: Some(err_text),
                             })
                             .await;
                     }
-                }
-                break res;
-            }
-            Err(err) => {
-                if cancel_token.is_cancelled() {
-                    return;
-                }
-                had_auth_error = true;
-                let err_text = format!("Token validation failed: {} (retrying in 30s)", err);
-                error!("[{}] {}", acc_tag, err_text);
-                if let Some(tx) = &status_tx {
-                    let _ = tx
-                        .send(AccountRuntimeStatus {
-                            login: acc_tag.clone(),
-                            state: "ERROR_RETRY".to_string(),
-                            current_game: target_game.clone(),
-                            current_channel: "-".to_string(),
-                            drop_name: "-".to_string(),
-                            progress_minutes: 0,
-                            required_minutes: 0,
-                            percent: 0.0,
-                            spade_count: 0,
-                            hls_segments_checked: 0,
-                        })
-                        .await;
-                }
-                if let Some(tx) = &event_tx {
-                    let cid = format!("proc_{}", &job_id[..8.min(job_id.len())]);
-                    let _ = tx
-                        .send(IpcEvent::ContainerEvent {
-                            job_id: job_id.clone(),
-                            container_id: cid,
-                            event: "error".to_string(),
-                            status: "running".to_string(),
-                            error: Some(err_text),
-                        })
-                        .await;
-                }
-                tokio::select! {
-                    _ = cancel_token.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                }
-            }
-        }
-    };
-
-    account.user_id = Some(user_id.clone());
-    account.login = login.clone();
-    let acc_tag = login.clone();
-
-    info!("[{}] Authenticated successfully! User ID: {}", acc_tag, user_id);
-
-    let mut hls = HlsWatcher::new();
-    let mut total_spades: u32 = 0;
-    let mut total_hls_segments: u32 = 0;
-    let mut current_streamer: Option<StreamerChannel> = None;
-    let mut streamer_blacklist: HashMap<String, Instant> = HashMap::new();
-    let mut completed_campaign_ids: HashSet<String> = HashSet::new();
-    let mut completed_sent = false;
-    let mut last_progress = None;
-    let mut stalled_ticks = 0;
-    let priorities: HashMap<_, _> = priority_streamers
-        .iter()
-        .enumerate()
-        .rev()
-        .map(|(i, s)| (s.trim().trim_start_matches('@').to_ascii_lowercase(), i))
-        .collect();
-    let cid = format!("proc_{}", &job_id[..8.min(job_id.len())]);
-
-    while !cancel_token.is_cancelled() {
-        streamer_blacklist.retain(|_, until| *until > Instant::now());
-        let lookup = async {
-            let inv = gql
-                .fetch_inventory_campaign_progress(&account.auth_token, &target_game)
-                .await?;
-            let scan = gql.scan_game(&target_game, &priorities, &inv).await?;
-            Ok::<_, anyhow::Error>((inv, scan))
-        };
-        let result = tokio::select! {
-            _ = cancel_token.cancelled() => break,
-            r = lookup => r,
-        };
-        let (inventory, scan) = match result {
-            Ok(pair) => pair,
-            Err(err) => {
-                warn!("[{}] Cannot refresh campaigns: {}", acc_tag, err);
-                if interruptible_sleep(&cancel_token, 15).await {
-                    break;
-                }
-                continue;
-            }
-        };
-        inventory.update_completed(scan.campaigns(), &mut completed_campaign_ids);
-        let current = current_streamer.as_ref().map(|s| s.login.as_str());
-        let choice = scan.choose(
-            &inventory,
-            &completed_campaign_ids,
-            &streamer_blacklist,
-            &priorities,
-            current,
-        );
-        let done = scan.all_done(&inventory, &completed_campaign_ids);
-        let mut joined = false;
-        let primary = if let Some((chosen, campaign)) = choice {
-            if !current_streamer
-                .as_ref()
-                .is_some_and(|s| s.id == chosen.id && s.broadcast_id == chosen.broadcast_id)
-            {
-                let connect = async {
-                    let mut attempt = 0;
-                    loop {
-                        let result = match gql.fetch_playback_token(&account.auth_token, &chosen.login).await {
-                            Ok(pt) => {
-                                hls.resolve_media_playlist(&chosen.login, &pt.signature, &pt.value)
-                                    .await
-                            }
-                            Err(err) => Err(err),
-                        };
-                        match result {
-                            Err(ref err) if retry_delay(&acc_tag, &chosen.login, err, attempt).await => attempt += 1,
-                            _ => break result,
-                        }
+                    tokio::select! {
+                        _ = cancel_token.cancelled() => return,
+                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
                     }
-                };
-                let Some(result) = cancel_token.run_until_cancelled(connect).await else {
-                    break;
-                };
-                if let Err(err) = result {
-                    warn!(
-                        "[{}] Cannot join {}: {}. Skipping for {}s",
-                        acc_tag,
-                        chosen.login,
-                        err,
-                        CHANNEL_COOLDOWN.as_secs()
-                    );
-                    streamer_blacklist.insert(chosen.login.clone(), Instant::now() + CHANNEL_COOLDOWN);
+                }
+            }
+        };
+
+        account.user_id = Some(user_id.clone());
+        account.login = login.clone();
+        let acc_tag = login.clone();
+
+        info!("[{}] Authenticated successfully! User ID: {}", acc_tag, user_id);
+
+        let mut hls = HlsWatcher::new();
+        let mut total_spades: u32 = 0;
+        let mut total_hls_segments: u32 = 0;
+        let mut current_streamer: Option<StreamerChannel> = None;
+        let mut streamer_blacklist: HashMap<String, Instant> = HashMap::new();
+
+        let mut completed_sent = false;
+
+        let priorities: HashMap<_, _> = priority_streamers
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, s)| (s.trim().trim_start_matches('@').to_ascii_lowercase(), i))
+            .collect();
+        let cid = format!("proc_{}", &job_id[..8.min(job_id.len())]);
+
+        while !cancel_token.is_cancelled() {
+            streamer_blacklist.retain(|_, until| *until > Instant::now());
+            let lookup = async {
+                let inv = gql
+                    .fetch_inventory_campaign_progress(&account.auth_token, &target_game)
+                    .await?;
+                let scan = gql.scan_game(&target_game, &priorities, &inv).await?;
+                Ok::<_, anyhow::Error>((inv, scan))
+            };
+            let result = tokio::select! {
+                _ = cancel_token.cancelled() => break,
+                r = lookup => r,
+            };
+            let (inventory, scan) = match result {
+                Ok(pair) => pair,
+                Err(err) => {
+                    watchdog.elapsed = Duration::ZERO;
+                    warn!("[{}] Cannot refresh campaigns: {}", acc_tag, err);
+                    if interruptible_sleep(&cancel_token, 15).await {
+                        break;
+                    }
                     continue;
                 }
-                info!("[{}] Joined {} for {}", acc_tag, chosen.login, campaign.id);
-                current_streamer = Some(chosen.clone());
-                joined = true;
-            }
-            let p = inventory.campaigns.iter().find(|p| p.campaign_id == campaign.id);
-            let progress = (
-                campaign.id.clone(),
-                p.map(|p| (p.campaign_watched, p.drop_index, p.drop_watched)),
-            );
-            if joined || last_progress.as_ref() != Some(&progress) {
-                stalled_ticks = 0;
-            } else {
-                stalled_ticks += 1;
-            }
-            last_progress = Some(progress);
-            // Some mixed campaigns only report a reward once the watch threshold is reached.
-            if stalled_ticks > (campaign.mixed_watch_minutes * 60).div_ceil(50).max(10) {
-                warn!("[{}] No progress on {}, rotating", acc_tag, chosen.login);
-                streamer_blacklist.insert(chosen.login.clone(), Instant::now() + Duration::from_secs(900));
-                current_streamer = None;
-                continue;
-            }
-            p
-        } else {
-            current_streamer = None;
-            inventory.primary().filter(|p| {
-                if done {
-                    p.is_completed
-                } else {
-                    !completed_campaign_ids.contains(&p.campaign_id)
-                }
-            })
-        };
-        let channel = current_streamer.as_ref().map(|s| s.login.clone());
-        let mut payload = if let Some(p) = primary {
-            telemetry_from_campaign(p, channel.clone(), channel.is_some())
-        } else {
-            let title = if done {
-                "Completed"
-            } else if channel.is_some() {
-                "Starting new campaign..."
-            } else {
-                "Searching..."
             };
-            TelemetryPayload {
-                campaign_name: format!("{} Drop", target_game),
-                current_drop: title.into(),
-                drop_name: title.into(),
-                campaign_percentage: if done { 100 } else { 0 },
-                active_streamer: channel.clone(),
-                is_actively_watching: channel.is_some(),
-                ..Default::default()
+            inventory.update_completed(scan.campaigns(), &mut completed_campaign_ids);
+            let current = current_streamer.as_ref().map(|s| s.login.as_str());
+            let live = current_streamer.as_ref().map_or(&[][..], |s| scan.on_stream(s));
+            let mut reconnect = false;
+            if let Some((action, id, minutes)) =
+                watchdog.observe(&inventory, &completed_campaign_ids, live, current.unwrap_or_default())
+            {
+                let login = current.unwrap_or_default();
+                let details = inventory
+                    .campaigns
+                    .iter()
+                    .find(|p| p.campaign_id == id)
+                    .map(|p| format!("{} {}/{}", p.campaign_name, p.campaign_watched, p.campaign_total))
+                    .unwrap_or_default();
+                warn!(
+                    "[{}] {} {} {} stalled for {} min on {}: {:?}",
+                    acc_tag, target_game, id, details, minutes, login, action
+                );
+                match action {
+                    Action::Diagnose => {
+                        let Some(summary) = cancel_token
+                            .run_until_cancelled(gql.session_summary(&account.auth_token, login))
+                            .await
+                        else {
+                            break;
+                        };
+                        info!(
+                            "[{}] Twitch session: {}",
+                            acc_tag,
+                            summary.unwrap_or_else(|_| "unavailable".into())
+                        );
+                    }
+                    Action::Rotate => {
+                        streamer_blacklist.insert(login.into(), Instant::now() + Duration::from_secs(900));
+                        if scan
+                            .choose(
+                                &inventory,
+                                &completed_campaign_ids,
+                                &streamer_blacklist,
+                                &priorities,
+                                current,
+                            )
+                            .is_none()
+                        {
+                            streamer_blacklist.remove(login);
+                            reconnect = true;
+                        }
+                    }
+                    Action::Reconnect => reconnect = true,
+                    Action::Restart => {
+                        spade = SpadeClient::new();
+                        continue 'account;
+                    }
+                    Action::Notify => {
+                        if let Some(tx) = &event_tx {
+                            let _ = tx
+                                .send(IpcEvent::ContainerEvent {
+                                    job_id: job_id.clone(),
+                                    container_id: cid.clone(),
+                                    event: "progress_stalled".into(),
+                                    status: "running".into(),
+                                    error: Some(format!("{} · {} · {} · {} мин", target_game, details, login, minutes)),
+                                })
+                                .await;
+                        }
+                    }
+                }
             }
-        };
-        payload.is_completed = done;
-        payload.campaigns = inventory
-            .campaigns
-            .iter()
-            .map(|p| CampaignMinutes {
-                id: p.campaign_id.clone(),
-                watched: p.campaign_watched,
-                total: p.campaign_total,
-                completed: completed_campaign_ids.contains(&p.campaign_id),
-            })
-            .collect();
-        let earned: Vec<_> = inventory
-            .campaigns
-            .iter()
-            .flat_map(|p| p.earned_drops.iter().cloned())
-            .collect();
-        payload.claimed_drops = (!earned.is_empty()).then_some(earned);
-        let state = if done {
-            "COMPLETED"
-        } else if channel.is_some() {
-            "FARMING"
-        } else {
-            "SEARCHING"
-        };
-        info!(
-            "[{}] {} {} | {} | {}/{} min | {} campaigns | HLS {} | Spades {}",
-            acc_tag,
-            state,
-            channel.as_deref().unwrap_or("-"),
-            payload.drop_name,
-            payload.campaign_watched,
-            payload.campaign_total,
-            payload.campaigns.len(),
-            total_hls_segments,
-            total_spades
-        );
-        if let Some(tx) = &status_tx {
-            let _ = tx
-                .send(AccountRuntimeStatus {
-                    login: acc_tag.clone(),
-                    state: state.into(),
-                    current_game: target_game.clone(),
-                    current_channel: channel.unwrap_or_else(|| "-".into()),
-                    drop_name: payload.drop_name.clone(),
-                    progress_minutes: payload.campaign_watched,
-                    required_minutes: payload.campaign_total,
-                    percent: payload.campaign_percentage as f32,
-                    spade_count: total_spades,
-                    hls_segments_checked: total_hls_segments,
+            if reconnect {
+                hls = HlsWatcher::new();
+                spade = SpadeClient::new();
+            }
+            let choice = scan.choose(
+                &inventory,
+                &completed_campaign_ids,
+                &streamer_blacklist,
+                &priorities,
+                current,
+            );
+            let done = scan.all_done(&inventory, &completed_campaign_ids);
+            let mut joined = false;
+            let primary = if let Some((chosen, campaign)) = choice {
+                if reconnect
+                    || !current_streamer
+                        .as_ref()
+                        .is_some_and(|s| s.id == chosen.id && s.broadcast_id == chosen.broadcast_id)
+                {
+                    let connect = async {
+                        let mut attempt = 0;
+                        loop {
+                            let result = match gql.fetch_playback_token(&account.auth_token, &chosen.login).await {
+                                Ok(pt) => {
+                                    hls.resolve_media_playlist(&chosen.login, &pt.signature, &pt.value)
+                                        .await
+                                }
+                                Err(err) => Err(err),
+                            };
+                            match result {
+                                Err(ref err) if retry_delay(&acc_tag, &chosen.login, err, attempt).await => {
+                                    attempt += 1
+                                }
+                                _ => break result,
+                            }
+                        }
+                    };
+                    let Some(result) = cancel_token.run_until_cancelled(connect).await else {
+                        break;
+                    };
+                    if let Err(err) = result {
+                        warn!(
+                            "[{}] Cannot join {}: {}. Skipping for {}s",
+                            acc_tag,
+                            chosen.login,
+                            err,
+                            CHANNEL_COOLDOWN.as_secs()
+                        );
+                        streamer_blacklist.insert(chosen.login.clone(), Instant::now() + CHANNEL_COOLDOWN);
+                        continue;
+                    }
+                    info!("[{}] Joined {} for {}", acc_tag, chosen.login, campaign.id);
+                    current_streamer = Some(chosen.clone());
+                    joined = true;
+                }
+                inventory.campaigns.iter().find(|p| p.campaign_id == campaign.id)
+            } else {
+                current_streamer = None;
+                inventory.primary().filter(|p| {
+                    if done {
+                        p.is_completed
+                    } else {
+                        !completed_campaign_ids.contains(&p.campaign_id)
+                    }
                 })
-                .await;
-        }
-        if let Some(tx) = &event_tx {
-            if joined || done != completed_sent {
+            };
+            let channel = current_streamer.as_ref().map(|s| s.login.clone());
+            let mut payload = if let Some(p) = primary {
+                telemetry_from_campaign(p, channel.clone(), channel.is_some())
+            } else {
+                let title = if done {
+                    "Completed"
+                } else if channel.is_some() {
+                    "Starting new campaign..."
+                } else {
+                    "Searching..."
+                };
+                TelemetryPayload {
+                    campaign_name: format!("{} Drop", target_game),
+                    current_drop: title.into(),
+                    drop_name: title.into(),
+                    campaign_percentage: if done { 100 } else { 0 },
+                    active_streamer: channel.clone(),
+                    is_actively_watching: channel.is_some(),
+                    ..Default::default()
+                }
+            };
+            payload.is_completed = done;
+            payload.campaigns = inventory
+                .campaigns
+                .iter()
+                .map(|p| CampaignMinutes {
+                    id: p.campaign_id.clone(),
+                    watched: p.campaign_watched,
+                    total: p.campaign_total,
+                    completed: completed_campaign_ids.contains(&p.campaign_id),
+                })
+                .collect();
+            let earned: Vec<_> = inventory
+                .campaigns
+                .iter()
+                .flat_map(|p| p.earned_drops.iter().cloned())
+                .collect();
+            payload.claimed_drops = (!earned.is_empty()).then_some(earned);
+            let state = if done {
+                "COMPLETED"
+            } else if channel.is_some() {
+                "FARMING"
+            } else {
+                "SEARCHING"
+            };
+            info!(
+                "[{}] {} {} | {} | {}/{} min | {} campaigns | HLS {} | Spades {}",
+                acc_tag,
+                state,
+                channel.as_deref().unwrap_or("-"),
+                payload.drop_name,
+                payload.campaign_watched,
+                payload.campaign_total,
+                payload.campaigns.len(),
+                total_hls_segments,
+                total_spades
+            );
+            if let Some(tx) = &status_tx {
                 let _ = tx
-                    .send(IpcEvent::ContainerEvent {
-                        job_id: job_id.clone(),
-                        container_id: cid.clone(),
-                        event: if done { "completed" } else { "spawned" }.into(),
-                        status: if done { "completed" } else { "running" }.into(),
-                        error: None,
+                    .send(AccountRuntimeStatus {
+                        login: acc_tag.clone(),
+                        state: state.into(),
+                        current_game: target_game.clone(),
+                        current_channel: channel.unwrap_or_else(|| "-".into()),
+                        drop_name: payload.drop_name.clone(),
+                        progress_minutes: payload.campaign_watched,
+                        required_minutes: payload.campaign_total,
+                        percent: payload.campaign_percentage as f32,
+                        spade_count: total_spades,
+                        hls_segments_checked: total_hls_segments,
                     })
                     .await;
             }
-            let _ = tx
-                .send(IpcEvent::TelemetryUpdate {
-                    job_id: job_id.clone(),
-                    account_id: account_id.clone(),
-                    account_login: acc_tag.clone(),
-                    game: target_game.clone(),
-                    container_id: cid.clone(),
-                    telemetry: payload,
-                })
-                .await;
-        }
-        completed_sent = done;
-        let Some(streamer) = current_streamer.clone() else {
-            if interruptible_sleep(&cancel_token, 60).await {
-                break;
+            if let Some(tx) = &event_tx {
+                if joined || done != completed_sent {
+                    let _ = tx
+                        .send(IpcEvent::ContainerEvent {
+                            job_id: job_id.clone(),
+                            container_id: cid.clone(),
+                            event: if done { "completed" } else { "spawned" }.into(),
+                            status: if done { "completed" } else { "running" }.into(),
+                            error: None,
+                        })
+                        .await;
+                }
+                let _ = tx
+                    .send(IpcEvent::TelemetryUpdate {
+                        job_id: job_id.clone(),
+                        account_id: account_id.clone(),
+                        account_login: acc_tag.clone(),
+                        game: target_game.clone(),
+                        container_id: cid.clone(),
+                        telemetry: payload,
+                    })
+                    .await;
             }
-            continue;
-        };
-        const POLLS_PER_TICK: u64 = 5;
-        const POLL_SECONDS: u64 = 10;
-        for _ in 0..POLLS_PER_TICK {
-            let poll = async {
-                let mut attempt = 0;
-                loop {
-                    match hls.poll_and_head_segments().await {
-                        Err(err) if retry_delay(&acc_tag, &streamer.login, &err, attempt).await => attempt += 1,
-                        result => break result,
+            completed_sent = done;
+            let Some(streamer) = current_streamer.clone() else {
+                if interruptible_sleep(&cancel_token, 60).await {
+                    break;
+                }
+                continue;
+            };
+            watchdog.start(scan.on_stream(&streamer));
+            let started = Instant::now();
+            let mut healthy = true;
+            let previous_segments = total_hls_segments;
+            const POLLS_PER_TICK: u64 = 5;
+            const POLL_SECONDS: u64 = 10;
+            for _ in 0..POLLS_PER_TICK {
+                let poll = async {
+                    let mut attempt = 0;
+                    loop {
+                        match hls.poll_and_head_segments().await {
+                            Err(err) if retry_delay(&acc_tag, &streamer.login, &err, attempt).await => {
+                                healthy = false;
+                                attempt += 1;
+                            }
+                            result => break result,
+                        }
+                    }
+                };
+                let Some(result) = cancel_token.run_until_cancelled(poll).await else {
+                    break;
+                };
+                match result {
+                    Ok(count) => total_hls_segments += count,
+                    Err(err) => {
+                        warn!(
+                            "[{}] Cannot read {}: {}. Skipping for {}s",
+                            acc_tag,
+                            streamer.login,
+                            err,
+                            CHANNEL_COOLDOWN.as_secs()
+                        );
+                        streamer_blacklist.insert(streamer.login.clone(), Instant::now() + CHANNEL_COOLDOWN);
+                        current_streamer = None;
+                        break;
                     }
                 }
-            };
-            let Some(result) = cancel_token.run_until_cancelled(poll).await else {
-                break;
-            };
-            match result {
-                Ok(count) => total_hls_segments += count,
-                Err(err) => {
-                    warn!(
-                        "[{}] Cannot read {}: {}. Skipping for {}s",
-                        acc_tag,
-                        streamer.login,
-                        err,
-                        CHANNEL_COOLDOWN.as_secs()
-                    );
-                    streamer_blacklist.insert(streamer.login.clone(), Instant::now() + CHANNEL_COOLDOWN);
-                    current_streamer = None;
+
+                if interruptible_sleep(&cancel_token, POLL_SECONDS).await {
                     break;
                 }
             }
 
-            if interruptible_sleep(&cancel_token, POLL_SECONDS).await {
+            if current_streamer.is_none() {
+                continue;
+            }
+
+            if cancel_token.is_cancelled() {
                 break;
             }
-        }
 
-        if current_streamer.is_none() {
-            continue;
-        }
-
-        if cancel_token.is_cancelled() {
-            break;
-        }
-
-        // Send Spade minute-watched heartbeat
-        let bcast_id = streamer.broadcast_id.as_deref().unwrap_or("0");
-        match spade
-            .send_minute_watched(&account.auth_token, &user_id, &streamer.id, bcast_id)
-            .await
-        {
-            Ok(true) => {
-                total_spades += 1;
-                debug!("[{}] Spade minute-watched sent (#{})", acc_tag, total_spades);
-            }
-            Ok(false) => {
-                debug!("[{}] Spade rejected or failed", acc_tag);
-            }
-            Err(err) => {
-                debug!("[{}] Spade network error: {}", acc_tag, err);
+            // Send Spade minute-watched heartbeat
+            let bcast_id = streamer.broadcast_id.as_deref().unwrap_or("0");
+            match spade
+                .send_minute_watched(&account.auth_token, &user_id, &streamer.id, bcast_id)
+                .await
+            {
+                Ok(true) => {
+                    if healthy && total_hls_segments > previous_segments {
+                        watchdog.elapsed = started.elapsed();
+                    }
+                    total_spades += 1;
+                    debug!("[{}] Spade minute-watched sent (#{})", acc_tag, total_spades);
+                }
+                Ok(false) => {
+                    debug!("[{}] Spade rejected or failed", acc_tag);
+                }
+                Err(err) => {
+                    debug!("[{}] Spade network error: {}", acc_tag, err);
+                }
             }
         }
+
+        break;
     }
-
     info!("[{}] Account worker stopped cleanly.", acc_tag);
 }

@@ -30,6 +30,13 @@ impl Scan {
         self.channels.iter().flat_map(|(_, c)| c)
     }
 
+    pub fn on_stream(&self, channel: &StreamerChannel) -> &[ChannelDropCampaign] {
+        self.channels
+            .iter()
+            .find(|(s, _)| s.id == channel.id && s.broadcast_id == channel.broadcast_id)
+            .map_or(&[], |(_, campaigns)| campaigns.as_slice())
+    }
+
     pub fn all_done(&self, inv: &Inventory, completed: &HashSet<String>) -> bool {
         !self.incomplete
             && !completed.is_empty()
@@ -74,7 +81,7 @@ impl Scan {
                     (
                         rank,
                         Reverse(count),
-                        priority == usize::MAX,
+                        rank.0 != usize::MAX && priority == usize::MAX,
                         current != Some(s.login.as_str()),
                         priority,
                     ),
@@ -324,6 +331,65 @@ mod tests {
                 .login,
             "c"
         );
+    }
+
+    #[test]
+    fn progress_survives_channel_switch_and_only_counts_confirmed_viewing() {
+        use crate::farm_worker::progress::{Action, Watchdog};
+        let mut tracker = Watchdog::default();
+        let scan = channels(&[("a", &["open"]), ("b", &["open"])]);
+        let inv = inventory(&[("open", 559, &[])]);
+        let done = HashSet::new();
+        let a = &scan.channels[0].1;
+        let b = &scan.channels[1].1;
+        tracker.observe(&inv, &done, &[], "");
+        tracker.start(a);
+        tracker.elapsed = Duration::from_secs(299);
+        assert_eq!(tracker.observe(&inv, &done, a, "a"), None);
+        tracker.elapsed = Duration::from_secs(600);
+        assert_eq!(tracker.observe(&inv, &done, &[], "a"), None);
+        tracker.elapsed = Duration::from_secs(600);
+        assert_eq!(tracker.observe(&Inventory::default(), &done, a, "a"), None);
+        tracker.start(b);
+        tracker.elapsed = Duration::from_secs(1);
+        assert_eq!(tracker.observe(&inv, &done, b, "b").unwrap().0, Action::Diagnose);
+        assert_eq!(tracker.observe(&inv, &done, b, "b"), None);
+        tracker.elapsed = Duration::from_secs(300);
+        assert_eq!(tracker.observe(&inv, &done, b, "b").unwrap().0, Action::Rotate);
+        tracker.elapsed = Duration::from_secs(300);
+        assert_eq!(tracker.observe(&inv, &HashSet::from(["open".into()]), b, "b"), None);
+        let priority = HashMap::from([("a".into(), 0)]);
+        assert_eq!(
+            scan.choose(&inv, &done, &HashMap::new(), &priority, Some("b"))
+                .unwrap()
+                .0
+                .login,
+            "b"
+        );
+    }
+
+    #[test]
+    fn parallel_progress_and_mixed_threshold_protect_viewing() {
+        use crate::farm_worker::progress::{Action, Watchdog};
+        let mut tracker = Watchdog::default();
+        let mut scan = channels(&[("a", &["open", "personal"])]);
+        let live = &mut scan.channels[0].1;
+        live[0].mixed_watch_minutes = 15;
+        let done = HashSet::new();
+        let mut inv = inventory(&[("open", 559, &[]), ("personal", 3, &["a"])]);
+        tracker.observe(&inv, &done, &[], "");
+        tracker.start(live);
+        for minute in 1..=21 {
+            tracker.elapsed = Duration::from_secs(60);
+            if minute != 17 && minute != 18 {
+                inv.campaigns[1].campaign_watched += 1;
+            }
+            assert_eq!(tracker.observe(&inv, &done, live, "a"), None);
+        }
+        tracker.elapsed = Duration::from_secs(60);
+        assert_eq!(tracker.observe(&inv, &done, live, "a"), None);
+        tracker.elapsed = Duration::from_secs(60);
+        assert_eq!(tracker.observe(&inv, &done, live, "a").unwrap().0, Action::Diagnose);
     }
 
     #[test]

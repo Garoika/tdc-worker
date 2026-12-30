@@ -152,6 +152,21 @@ impl TwitchGqlClient {
         }
     }
 
+    pub async fn session_summary(&self, auth_token: &str, channel: &str) -> Result<String> {
+        tracing::trace!(target: "tdc_http", "session");
+        let response: Value = self.http.post(GQL_URL).headers(Self::headers(auth_token))
+            .json(&json!({
+                "operationName": "DropCurrentSessionContext",
+                "variables": {"channelLogin": channel},
+                "extensions": {"persistedQuery": {"version": 1,
+                    "sha256Hash": "4d06b702d25d652afb9ef835d2a550031f1cf762b193523a92166f40ea3d142b"}}
+            })).send().await?.error_for_status()?.json().await?;
+        let session = &response["data"]["currentUser"]["dropCurrentSession"];
+        Ok(format!("channel={} drop={} minutes={}/{}",
+            session["channel"]["name"], session["dropID"],
+            session["currentMinutesWatched"], session["requiredMinutesWatched"]))
+    }
+
     fn headers(auth_token: &str) -> HeaderMap {
         let mut map = HeaderMap::new();
         map.insert(HeaderName::from_static("client-id"), HeaderValue::from_static(TWITCH_CLIENT_ID));
