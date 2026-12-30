@@ -62,6 +62,7 @@ pub struct AccountTelemetryState {
     pub drop_index: i32,
     pub drop_total: i32,
     pub is_actively_watching: bool,
+    pub is_completed: bool,
     pub has_error: bool,
 }
 
@@ -112,6 +113,7 @@ impl StateTracker {
             drop_index: 1,
             drop_total: 1,
             is_actively_watching: false,
+            is_completed: false,
             has_error: false,
         });
     }
@@ -127,6 +129,9 @@ impl StateTracker {
     fn build_state_file(&mut self, now: u64, ram_used: f64, ram_total: f64) -> WorkerStateFile {
         let mut games_map: BTreeMap<String, GameStateInfo> = BTreeMap::new();
         let mut game_errors: BTreeMap<String, usize> = BTreeMap::new();
+        // Track (priority_tier, left_mins) per game so completed/idle stubs never skew ETA:
+        // tier 2 = actively watching & uncompleted, tier 1 = uncompleted waiting, tier 0 = completed
+        let mut best_eta: BTreeMap<String, (u8, i32)> = BTreeMap::new();
 
         for acc in self.accounts.values() {
             let g = games_map.entry(acc.game.clone()).or_insert_with(|| GameStateInfo {
@@ -136,7 +141,7 @@ impl StateTracker {
                 waiting_count: 0,
                 is_active: false,
                 streamers: Vec::new(),
-                min_watched: i32::MAX,
+                min_watched: 0,
                 required_minutes: 60,
                 left_minutes: 60,
                 time_left: "Searching...".to_string(),
@@ -148,7 +153,8 @@ impl StateTracker {
             if acc.has_error {
                 *game_errors.entry(acc.game.clone()).or_insert(0) += 1;
             }
-            if acc.is_actively_watching && !acc.streamer.is_empty() {
+            let is_watching = acc.is_actively_watching && !acc.streamer.is_empty();
+            if is_watching {
                 g.active_count += 1;
                 g.is_active = true;
                 if !g.streamers.contains(&acc.streamer) && g.streamers.len() < 5 {
@@ -158,22 +164,44 @@ impl StateTracker {
                 g.waiting_count += 1;
             }
 
-            if acc.watched_mins < g.min_watched {
+            let left = if acc.is_completed {
+                0
+            } else {
+                (acc.required_mins - acc.watched_mins).max(0)
+            };
+            let tier = if !acc.is_completed && is_watching {
+                2
+            } else if !acc.is_completed {
+                1
+            } else {
+                0
+            };
+            let replace = match best_eta.get(&acc.game) {
+                None => true,
+                Some(&(prev_tier, prev_left)) => {
+                    tier > prev_tier
+                        || (tier == prev_tier
+                            && (left > prev_left
+                                || (tier == 0 && left == prev_left && acc.watched_mins > g.min_watched)))
+                }
+            };
+            if replace {
+                best_eta.insert(acc.game.clone(), (tier, left));
                 g.min_watched = acc.watched_mins;
+                if acc.required_mins > 0 {
+                    g.required_minutes = acc.required_mins;
+                }
+                g.left_minutes = left;
+                g.drop_index = acc.drop_index;
+                g.drop_total = acc.drop_total;
             }
-            if acc.required_mins > 0 {
-                g.required_minutes = acc.required_mins;
-            }
-            g.drop_index = acc.drop_index;
-            g.drop_total = acc.drop_total;
         }
 
         for (game_name, g) in games_map.iter_mut() {
-            if g.min_watched == i32::MAX {
-                g.min_watched = 0;
-            }
-            g.left_minutes = (g.required_minutes - g.min_watched).max(0);
-            let base_time = if g.is_active {
+            let tier = best_eta.get(game_name).map(|&(t, _)| t).unwrap_or(0);
+            let base_time = if tier == 0 {
+                "Done".to_string()
+            } else if g.is_active {
                 format_duration_en(g.left_minutes)
             } else {
                 "Searching...".to_string()
@@ -330,6 +358,7 @@ pub fn record_telemetry(
     drop_tot: i32,
     streamer: Option<&str>,
     is_watching: bool,
+    is_completed: bool,
     drop_name: Option<&str>,
 ) {
     if let Ok(mut t) = get_tracker().lock() {
@@ -344,6 +373,7 @@ pub fn record_telemetry(
             drop_index: 1,
             drop_total: 1,
             is_actively_watching: false,
+            is_completed: false,
             has_error: false,
         });
 
@@ -362,6 +392,7 @@ pub fn record_telemetry(
             }
         }
         entry.is_actively_watching = is_watching;
+        entry.is_completed = is_completed;
         entry.has_error = false;
 
         let now_hms = {
@@ -507,5 +538,67 @@ mod tests {
         }"#;
         let parsed: WorkerStateFile = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(game_names(&parsed), vec!["Escape from Tarkov", "Standoff 2"]);
+    }
+
+    #[test]
+    fn eta_ignores_completed_zero_minute_stubs_and_tracks_slowest_active_account() {
+        let mut tracker = StateTracker::new(100, 1);
+        tracker.accounts.insert("done_stub".into(), AccountTelemetryState {
+            login: "dumaweson666".into(),
+            game: "Escape from Tarkov".into(),
+            streamer: String::new(),
+            watched_mins: 0,
+            required_mins: 600,
+            percent: 100,
+            drop_index: 1,
+            drop_total: 1,
+            is_actively_watching: false,
+            is_completed: true,
+            has_error: false,
+        });
+        tracker.accounts.insert("active_slow".into(), AccountTelemetryState {
+            login: "traplaykod02".into(),
+            game: "Escape from Tarkov".into(),
+            streamer: "huntpremier".into(),
+            watched_mins: 561,
+            required_mins: 600,
+            percent: 94,
+            drop_index: 10,
+            drop_total: 10,
+            is_actively_watching: true,
+            is_completed: false,
+            has_error: false,
+        });
+        tracker.accounts.insert("active_fast".into(), AccountTelemetryState {
+            login: "mclaura11zzz".into(),
+            game: "Escape from Tarkov".into(),
+            streamer: "huntpremier".into(),
+            watched_mins: 592,
+            required_mins: 600,
+            percent: 99,
+            drop_index: 10,
+            drop_total: 10,
+            is_actively_watching: true,
+            is_completed: false,
+            has_error: false,
+        });
+
+        let state = tracker.build_state_file(110, 0.0, 0.0);
+        let g = &state.games["Escape from Tarkov"];
+        assert_eq!(g.min_watched, 561);
+        assert_eq!(g.required_minutes, 600);
+        assert_eq!(g.left_minutes, 39);
+        assert_eq!(g.time_left, "39m");
+
+        // When all accounts complete, ETA reports Done instead of Searching or 10h
+        for acc in tracker.accounts.values_mut() {
+            acc.is_actively_watching = false;
+            acc.is_completed = true;
+        }
+        let done_state = tracker.build_state_file(120, 0.0, 0.0);
+        let g_done = &done_state.games["Escape from Tarkov"];
+        assert_eq!(g_done.left_minutes, 0);
+        assert_eq!(g_done.time_left, "Done");
+        assert_eq!(g_done.min_watched, 592);
     }
 }

@@ -367,6 +367,7 @@ async fn connect_and_serve(
                         telemetry.drop_total,
                         telemetry.active_streamer.as_deref(),
                         telemetry.is_actively_watching,
+                        telemetry.is_completed,
                         Some(telemetry.drop_name.as_str()),
                     );
                     let (ram_u, ram_t) = get_system_ram_mb();
