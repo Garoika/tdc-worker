@@ -95,6 +95,8 @@ pub async fn run_account_worker(
 ) {
     let acc_tag = if !account.login.is_empty() {
         account.login.clone()
+    } else if account_id.is_empty() {
+        job_id.clone()
     } else {
         account_id.clone()
     };
@@ -113,6 +115,7 @@ pub async fn run_account_worker(
     let mut watchdog = Watchdog::default();
     let mut spade = spade;
     let mut completed_campaign_ids = HashSet::new();
+    let mut last_spade = None;
     'account: loop {
         info!("[{}] Authenticating account via Twitch GQL...", acc_tag);
 
@@ -186,7 +189,7 @@ pub async fn run_account_worker(
         account.login = login.clone();
         let acc_tag = login.clone();
 
-        info!("[{}] Authenticated successfully! User ID: {}", acc_tag, user_id);
+        info!("[{acc_tag}] Authenticated user={user_id} job={job_id} game={target_game}");
 
         let mut hls = HlsWatcher::new();
         let mut total_spades: u32 = 0;
@@ -206,6 +209,7 @@ pub async fn run_account_worker(
 
         while !cancel_token.is_cancelled() {
             streamer_blacklist.retain(|_, until| *until > Instant::now());
+            let lookup_start = Instant::now();
             let lookup = async {
                 let inv = gql
                     .fetch_inventory_campaign_progress(&account.auth_token, &target_game)
@@ -230,6 +234,18 @@ pub async fn run_account_worker(
             };
             inventory.update_completed(scan.campaigns(), &mut completed_campaign_ids);
             let current = current_streamer.as_ref().map(|s| s.login.as_str());
+            debug!(
+                "[{acc_tag}] Inventory channel={} lookup_ms={} campaigns={}",
+                current.unwrap_or("-"), lookup_start.elapsed().as_millis(), inventory.campaigns.len()
+            );
+            for p in &inventory.campaigns {
+                debug!(
+                    "[{acc_tag}] Campaign {} {} {}/{} drop={}/{} {} {}/{} completed={}",
+                    p.campaign_id, p.campaign_name, p.campaign_watched, p.campaign_total,
+                    p.drop_index, p.drop_total, p.drop_name, p.drop_watched, p.drop_required,
+                    completed_campaign_ids.contains(&p.campaign_id)
+                );
+            }
             let live = current_streamer.as_ref().map_or(&[][..], |s| scan.on_stream(s));
             let mut reconnect = false;
             if let Some((action, id, minutes)) =
@@ -475,7 +491,7 @@ pub async fn run_account_worker(
                 let poll = async {
                     let mut attempt = 0;
                     loop {
-                        match hls.poll_and_head_segments().await {
+                        match hls.poll_and_head_segments(&acc_tag, &streamer.login).await {
                             Err(err) if retry_delay(&acc_tag, &streamer.login, &err, attempt).await => {
                                 healthy = false;
                                 attempt += 1;
@@ -518,24 +534,26 @@ pub async fn run_account_worker(
 
             // Send Spade minute-watched heartbeat
             let bcast_id = streamer.broadcast_id.as_deref().unwrap_or("0");
-            match spade
+            let sent_at = Instant::now();
+            let gap_ms = last_spade.replace(sent_at).map(|prev| sent_at.duration_since(prev).as_millis());
+            let response = spade
                 .send_minute_watched(&account.auth_token, &user_id, &streamer.id, bcast_id)
-                .await
-            {
-                Ok(true) => {
-                    if healthy && total_hls_segments > previous_segments {
-                        watchdog.elapsed = started.elapsed();
-                    }
-                    total_spades += 1;
-                    debug!("[{}] Spade minute-watched sent (#{})", acc_tag, total_spades);
+                .await;
+            if matches!(response, Ok((_, Some(200 | 204)))) {
+                if healthy && total_hls_segments > previous_segments {
+                    watchdog.elapsed = started.elapsed();
                 }
-                Ok(false) => {
-                    debug!("[{}] Spade rejected or failed", acc_tag);
-                }
-                Err(err) => {
-                    debug!("[{}] Spade network error: {}", acc_tag, err);
-                }
+                total_spades += 1;
             }
+            let result = match response {
+                Ok((http, status)) => format!("http={http} status={}", status.unwrap_or_default()),
+                Err(err) => format!("error={err}"),
+            };
+            debug!(
+                "[{acc_tag}] Spade {} broadcast={bcast_id} {result} gap_ms={} request_ms={} segments={} total={total_spades}",
+                streamer.login, gap_ms.unwrap_or_default(), sent_at.elapsed().as_millis(),
+                total_hls_segments - previous_segments
+            );
         }
 
         break;

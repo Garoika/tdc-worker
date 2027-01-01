@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::debug;
 
 pub struct HlsWatcher {
@@ -68,7 +68,8 @@ impl HlsWatcher {
 
     /// Polls the media playlist and sends HEAD requests for any newly appeared segments.
     /// Returns the number of new segments checked.
-    pub async fn poll_and_head_segments(&mut self) -> Result<u32> {
+    pub async fn poll_and_head_segments(&mut self, account: &str, channel: &str) -> Result<u32> {
+        let started = Instant::now();
         let media_url = match &self.media_playlist_url {
             Some(url) => url.clone(),
             None => return Err(anyhow!("Media playlist URL not resolved yet")),
@@ -86,6 +87,8 @@ impl HlsWatcher {
         let body = resp.text().await.context("Failed to read media playlist")?;
 
         let mut segments = Vec::new();
+        let mut ad_marker = false;
+        let mut discontinuity = false;
         let mut pending = false;
 
         for line in body.lines() {
@@ -93,6 +96,10 @@ impl HlsWatcher {
             if trimmed.is_empty() {
                 continue;
             }
+            if trimmed.starts_with("#EXT-X-DATERANGE:") {
+                ad_marker |= trimmed.contains("stitched-ad") || trimmed.contains("X-TV-TWITCH-AD-");
+            }
+            discontinuity |= trimmed == "#EXT-X-DISCONTINUITY";
             if trimmed.starts_with("#EXTINF:") {
                 pending = true;
                 continue;
@@ -106,6 +113,7 @@ impl HlsWatcher {
         }
 
         let mut newly_checked = 0;
+        let mut failed = 0;
         for segment in segments {
             if self.seen_segments.contains(&segment) {
                 continue;
@@ -122,14 +130,20 @@ impl HlsWatcher {
                     }
                 }
                 Ok(head_resp) => {
-                    debug!("Segment HEAD returned non-success: {}", head_resp.status());
+                    failed += 1;
+                    debug!("[{account}] {channel} segment HTTP {}", head_resp.status());
                 }
                 Err(err) => {
-                    debug!("Segment HEAD request failed: {}", err);
+                    failed += 1;
+                    debug!("[{account}] {channel} segment error: {}", err.without_url());
                 }
             }
         }
 
+        debug!(
+            "[{account}] HLS {channel} new={newly_checked} failed={failed} ad_marker={ad_marker} discontinuity={discontinuity} poll_ms={}",
+            started.elapsed().as_millis()
+        );
         Ok(newly_checked)
     }
 }

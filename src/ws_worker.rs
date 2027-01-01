@@ -205,10 +205,6 @@ fn is_cmd_available(cmd: &str) -> bool {
 pub async fn run_ws_worker() -> Result<()> {
     let cfg = load_worker_config();
 
-    info!("=== TDC Pure Rust Native Worker v0.2.0 (Build #{}) ===", include_str!("../BUILD_NUMBER").trim());
-    info!("Master Server URL : {}", cfg.master_url);
-    info!("Worker Token      : {}", if cfg.worker_token.is_empty() { "(empty)" } else { "********" });
-
     try_launch_monitor_window();
     crate::state_writer::update_connection_info(&cfg.master_url, false);
 
@@ -221,7 +217,7 @@ pub async fn run_ws_worker() -> Result<()> {
     let mut retry_delay = 1u64;
 
     loop {
-        info!("Connecting to TDC Master Server at {}...", cfg.master_url);
+        info!("Connecting to TDC Master Server");
 
         match connect_and_serve(&cfg, &gql_client, &spade_client, event_tx.clone(), &mut event_rx, Arc::clone(&active_jobs)).await {
             Ok(()) => {
@@ -316,6 +312,7 @@ async fn connect_and_serve(
                 crate::state_writer::save_state_to_disk(ram_used, ram_total);
 
                 let active_count = active_jobs.lock().await.len();
+                debug!("Heartbeat jobs={} ram_mb={}/{}", active_count, ram_used, ram_total);
                 let hb = json!({
                     "type": "HEARTBEAT",
                     "timestamp": now_epoch,

@@ -237,7 +237,7 @@ impl TwitchGqlClient {
             };
 
             if json_val.get("errors").is_some() && json_val.pointer("/data/currentUser").map(|v| v.is_null()).unwrap_or(true) {
-                last_err = anyhow!("Twitch GQL returned errors: {}", json_val["errors"]);
+                last_err = anyhow!("Twitch GQL returned errors during token validation");
                 if attempt < backoff_secs.len() {
                     tokio::time::sleep(std::time::Duration::from_secs(backoff_secs[attempt])).await;
                     continue;

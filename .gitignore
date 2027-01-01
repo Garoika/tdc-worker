@@ -12,6 +12,7 @@ desktop.ini
 
 # Rust Build Output
 /target
+/logs/
 tdc-worker
 tdc-worker.exe
 tdc-dashboard.exe

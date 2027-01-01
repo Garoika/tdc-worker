@@ -16,7 +16,6 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
-use tracing_subscriber::{fmt, EnvFilter};
 
 use crate::models::{AccountCredentials, AccountRuntimeStatus};
 use crate::twitch_gql::TwitchGqlClient;
@@ -109,12 +108,7 @@ async fn main() -> anyhow::Result<()> {
         || Path::new(".worker_config.json").exists()
         || Path::new("../.worker_config.json").exists()
     {
-        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-        fmt()
-            .with_writer(crate::logger::DualWriter)
-            .with_env_filter(filter)
-            .with_target(false)
-            .init();
+        logger::init(logger::DualWriter);
         tokio::spawn(autoupdate::start_autoupdate_loop(Duration::from_secs(60)));
         return ws_worker::run_ws_worker().await;
     }
@@ -126,12 +120,7 @@ async fn main() -> anyhow::Result<()> {
 
 async fn run_ipc_engine() -> anyhow::Result<()> {
     // Structured logs to stderr so stdout is strictly clean JSON lines
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(filter)
-        .with_target(false)
-        .init();
+    logger::init(std::io::stderr);
 
     tracing::info!("=== TDC Pure Rust Twitch Drops Farm Engine (IPC Mode) ===");
 
@@ -168,7 +157,7 @@ async fn run_ipc_engine() -> anyhow::Result<()> {
         let cmd: crate::models::IpcCommand = match serde_json::from_str(trimmed) {
             Ok(c) => c,
             Err(err) => {
-                tracing::warn!("Failed to parse IPC command: {}. Line: {}", err, trimmed);
+                tracing::warn!("Invalid IPC command at line {}, column {}", err.line(), err.column());
                 continue;
             }
         };
@@ -245,12 +234,7 @@ async fn run_ipc_engine() -> anyhow::Result<()> {
 }
 
 async fn run_standalone_engine() -> anyhow::Result<()> {
-    // Initialize structured logging
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .init();
+    logger::init(std::io::stdout);
 
     info!("=== TDC Pure Rust Twitch Drops Farm Engine v0.1.0 ===");
     info!("Runtime: Native Rust (tokio async multi-thread)");

@@ -26,7 +26,7 @@ impl SpadeClient {
         user_id: &str,
         channel_id: &str,
         broadcast_id: &str,
-    ) -> Result<bool> {
+    ) -> Result<(u16, Option<i64>)> {
         let parsed_user_id = user_id.parse::<i64>().unwrap_or(0);
         let payload = json!([{
             "event": "minute-watched",
@@ -70,13 +70,14 @@ impl SpadeClient {
 
         tracing::trace!(target: "tdc_http", "spade");
         let resp = req.json(&body).send().await.context("Failed to send Spade GQL mutation")?;
-        if !resp.status().is_success() {
-            return Ok(false);
+        let http = resp.status();
+        if !http.is_success() {
+            return Ok((http.as_u16(), None));
         }
 
         let json_val: Value = resp.json().await.context("Failed to parse Spade GQL response")?;
-        let status_code = json_val.pointer("/data/sendSpadeEvents/statusCode").and_then(|v| v.as_i64()).unwrap_or(0);
+        let status_code = json_val.pointer("/data/sendSpadeEvents/statusCode").and_then(|v| v.as_i64());
 
-        Ok(status_code == 204 || status_code == 200)
+        Ok((http.as_u16(), status_code))
     }
 }
